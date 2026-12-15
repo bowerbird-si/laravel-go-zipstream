@@ -26,7 +26,7 @@ func (b *Builder) Fingerprint(ctx context.Context) (string, error) {
 	ctx = b.context(ctx)
 	var hashes []string
 	for _, e := range b.queue.Entries() {
-		file := e.Value
+		file := e.Value.src
 		size, known, err := file.Filesize(ctx)
 		if err != nil {
 			return "", err

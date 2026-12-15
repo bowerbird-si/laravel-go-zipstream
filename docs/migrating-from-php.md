@@ -69,7 +69,7 @@ return laravelzipstream.Create(r.Context(), "package.zip").
 
 ### Private HTTP cache headers (`core.http_headers`)
 
-`zipstream.HTTPHeaders` and `Builder.Response()` default to `Cache-Control: private, no-store` and omit `Pragma: public` so shared caches do not store authenticated downloads, and the core `zipstream.New` requires opting in to `WithSendHTTPHeaders(true)` (while `Builder.Response()` always sets HTTP headers). Override `Cache-Control` via `Response().WithHeader("Cache-Control", ...)` when serving intentionally public archives.
+`zipstream.HTTPHeaders` and `Builder.Response()` default to `Cache-Control: private, no-store` and omit `Pragma: public` so shared caches do not store authenticated downloads, and the core `zipstream.New` requires opting in to `WithSendHTTPHeaders(true)` (while `Builder.Response()` always sets HTTP headers). Override caller-controlled response headers such as `Cache-Control`, `Content-Type`, or `Content-Disposition` via `Response().WithHeader(...)` when needed (`Content-Length` is set from the predicted archive size whenever size prediction succeeds).
 
 ### MS-DOS timestamp upper bound (`core.dos_timestamp`)
 

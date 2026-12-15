@@ -635,14 +635,17 @@ func TestBuilderPanicCleansUpLocalAndDiskCache(t *testing.T) {
 	}
 }
 
-func TestBuilderNonSeekableRejectedWhenZeroHeaderDisabled(t *testing.T) {
+func TestBuilderZeroHeaderDisabledSeekability(t *testing.T) {
+	ctx := context.Background()
 	cfg := DefaultConfig()
 	cfg.EnableZeroHeader = false
+
+	// 1. Non-seekable callback is rejected by PredictSize and HTTP Response before streaming.
 	b := NewBuilder(cfg, "noseek").AddCallback(func(context.Context) (io.ReadCloser, error) {
 		return io.NopCloser(strings.NewReader("abc")), nil
 	}, "a.txt", WithSourceFilesize(3))
-	if _, err := b.PredictSize(context.Background()); !errors.Is(err, zipstream.ErrStreamNotSeekable) {
-		t.Fatalf("PredictSize with non-seekable + EnableZeroHeader=false: got %v, want ErrStreamNotSeekable", err)
+	if _, err := b.PredictSize(ctx); !errors.Is(err, zipstream.ErrStreamNotSeekable) {
+		t.Fatalf("PredictSize with non-seekable callback: got %v, want ErrStreamNotSeekable", err)
 	}
 
 	app := newTestApp(t, func(r *routing.Router, _ *config.Config) {
@@ -655,6 +658,252 @@ func TestBuilderNonSeekableRejectedWhenZeroHeaderDisabled(t *testing.T) {
 		})
 	}, func(c *Config) { c.EnableZeroHeader = false })
 	app.Get("/api/noseek").AssertStatus(http.StatusInternalServerError)
+
+	// 2. Pipe-backed *os.File implements io.ReadSeeker at type level but fails Seek;
+	//    NewReaderFile must probe Seek and reject it before prediction.
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pr.Close()
+	defer pw.Close()
+	bPipe := NewBuilder(cfg, "pipe").AddReader(pr, "pipe.txt", WithSourceFilesize(3))
+	if _, err := bPipe.PredictSize(ctx); !errors.Is(err, zipstream.ErrStreamNotSeekable) {
+		t.Fatalf("PredictSize with pipe *os.File: got %v, want ErrStreamNotSeekable", err)
+	}
+
+	// 3. Seekable callback returning *os.File succeeds for PredictSize, WriteTo, and HTTP Response,
+	//    and opens the callback only once per WriteTo/Response.
+	tmpPath := filepath.Join(t.TempDir(), "seekable.txt")
+	if err := os.WriteFile(tmpPath, []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	opens := 0
+	bSeekCb := NewBuilder(cfg, "seekcb").AddCallback(func(context.Context) (io.ReadCloser, error) {
+		opens++
+		return os.Open(tmpPath)
+	}, "seekable.txt", WithSourceFilesize(5))
+	predicted, err := bSeekCb.PredictSize(ctx)
+	if err != nil {
+		t.Fatalf("PredictSize with seekable callback failed: %v", err)
+	}
+	opens = 0
+	var out bytes.Buffer
+	written, err := bSeekCb.WriteTo(ctx, &out)
+	if err != nil {
+		t.Fatalf("WriteTo with seekable callback failed: %v", err)
+	}
+	if written != predicted {
+		t.Fatalf("seekable callback written=%d want=%d", written, predicted)
+	}
+	if opens != 1 {
+		t.Fatalf("seekable callback opened %d times during WriteTo, want 1", opens)
+	}
+	zr, err := zip.NewReader(bytes.NewReader(out.Bytes()), int64(out.Len()))
+	if err != nil || len(zr.File) != 1 {
+		t.Fatalf("invalid archive from seekable callback: %v", err)
+	}
+	rc, err := zr.File[0].Open()
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBody, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || string(gotBody) != "hello" {
+		t.Fatalf("seekable callback content=%q err=%v", gotBody, err)
+	}
+
+	// 4. DiskFile returns a seekable *storage.File and must succeed when EnableZeroHeader=false.
+	diskRoot := t.TempDir()
+	disk, err := storage.New(config.Filesystems{
+		Default: "local",
+		Disks:   map[string]config.Disk{"local": config.LocalDisk{Root: diskRoot}},
+	}, diskRoot, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := disk.Put(ctx, "disk.txt", []byte("from-disk")); err != nil {
+		t.Fatal(err)
+	}
+	bDisk := NewBuilder(cfg, "diskseek").AddFromDiskInstance(disk, "disk.txt")
+	diskPredicted, err := bDisk.PredictSize(ctx)
+	if err != nil {
+		t.Fatalf("PredictSize with DiskFile + EnableZeroHeader=false failed: %v", err)
+	}
+	out.Reset()
+	diskWritten, err := bDisk.WriteTo(ctx, &out)
+	if err != nil {
+		t.Fatalf("WriteTo with DiskFile + EnableZeroHeader=false failed: %v", err)
+	}
+	if diskWritten != diskPredicted {
+		t.Fatalf("DiskFile written=%d want=%d", diskWritten, diskPredicted)
+	}
+
+	// 5. HTTP Response with seekable callback succeeds and opens the callback once on GET.
+	httpOpens := 0
+	appSeek := newTestApp(t, func(r *routing.Router, _ *config.Config) {
+		r.Get("/seekable", func(r *web.Request) *web.Response {
+			return Create(r.Context(), "seekable").
+				AddCallback(func(context.Context) (io.ReadCloser, error) {
+					httpOpens++
+					return os.Open(tmpPath)
+				}, "seekable.txt", WithSourceFilesize(5)).
+				Response()
+		})
+	}, func(c *Config) { c.EnableZeroHeader = false })
+	resp := appSeek.Get("/api/seekable").AssertOK()
+	if httpOpens != 1 {
+		t.Fatalf("HTTP GET opened seekable callback %d times, want 1", httpOpens)
+	}
+	if resp.Header.Get("Content-Length") == "" {
+		t.Fatal("expected Content-Length on seekable callback response")
+	}
+}
+
+func TestBuilderReplacementUsesOriginalChargedMetadata(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.ConflictStrategy = zipstream.ConflictReplace
+	// 46 + len("a.txt") + 500 = 551; 46 + len("b.txt") + 422 = 473 -> 1024 total.
+	cfg.MaxCentralDirectoryBytes = 1024
+
+	srcA, err := NewRawFile([]byte("a"), "a.txt", WithSourceComment(strings.Repeat("a", 500)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := NewBuilder(cfg, "meta-replace").
+		AddSource(srcA).
+		AddRaw([]byte("b"), "b.txt", WithSourceComment(strings.Repeat("b", 422)))
+	if b.Err() != nil {
+		t.Fatalf("initial additions failed: %v", b.Err())
+	}
+
+	// Mutating srcA's comment after queuing must NOT inflate the credit when replacing a.txt.
+	srcA.SetComment(strings.Repeat("x", 900))
+	b.AddRaw([]byte("a2"), "a.txt", WithSourceComment(strings.Repeat("c", 501)))
+	if !errors.Is(b.Err(), zipstream.ErrLimitExceeded) {
+		t.Fatalf("expected ErrLimitExceeded after growing comment on replaced entry, got %v", b.Err())
+	}
+
+	// Conversely, shrinking an entry's comment after queuing must NOT under-credit its replacement.
+	cfg2 := DefaultConfig()
+	cfg2.ConflictStrategy = zipstream.ConflictReplace
+	// 46 + len("a.txt") + 973 = 1024
+	cfg2.MaxCentralDirectoryBytes = 1024
+	srcA2, err := NewRawFile([]byte("a"), "a.txt", WithSourceComment(strings.Repeat("a", 973)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2 := NewBuilder(cfg2, "meta-shrink").AddSource(srcA2)
+	srcA2.SetComment("")
+	b2.AddRaw([]byte("a2"), "a.txt", WithSourceComment(strings.Repeat("z", 973)))
+	if b2.Err() != nil {
+		t.Fatalf("unexpected error replacing after shrinking comment: %v", b2.Err())
+	}
+}
+
+func TestBuilderAddRawPlansRemainingBudgetBeforeClone(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.ConflictStrategy = zipstream.ConflictSkip
+	cfg.MaxRawBytes = 10
+
+	b := NewBuilder(cfg, "raw-budget").AddRaw([]byte("123456"), "a.txt")
+	if b.Err() != nil {
+		t.Fatal(b.Err())
+	}
+	// Duplicate under ConflictSkip must skip cleanly even when len(data) > remaining budget.
+	b.AddRaw([]byte("12345678"), "a.txt")
+	if b.Err() != nil {
+		t.Fatalf("ConflictSkip duplicate failed: %v", b.Err())
+	}
+	// New entry exceeding remaining budget (6 + 5 > 10) must fail.
+	b.AddRaw([]byte("12345"), "b.txt")
+	if !errors.Is(b.Err(), zipstream.ErrLimitExceeded) {
+		t.Fatalf("expected ErrLimitExceeded, got %v", b.Err())
+	}
+
+	// Under ConflictReplace, replacing a 6-byte entry with a 10-byte entry fits in MaxRawBytes=10.
+	cfg.ConflictStrategy = zipstream.ConflictReplace
+	b2 := NewBuilder(cfg, "raw-replace").
+		AddRaw([]byte("123456"), "a.txt").
+		AddRaw([]byte("0123456789"), "a.txt")
+	if b2.Err() != nil {
+		t.Fatalf("ConflictReplace within budget failed: %v", b2.Err())
+	}
+}
+
+type scriptedBody struct {
+	reads []struct {
+		data string
+		err  error
+	}
+	idx    int
+	closed bool
+}
+
+func (s *scriptedBody) Read(p []byte) (int, error) {
+	if s.idx >= len(s.reads) {
+		return 0, io.EOF
+	}
+	step := s.reads[s.idx]
+	s.idx++
+	n := copy(p, step.data)
+	return n, step.err
+}
+
+func (s *scriptedBody) Close() error {
+	s.closed = true
+	return nil
+}
+
+func TestExactLengthReaderZeroReadsAndCachedProbe(t *testing.T) {
+	// (0, nil) followed by extra byte on 0-length expectation must fail Close with ErrFileSizeIncorrect.
+	body1 := &scriptedBody{reads: []struct {
+		data string
+		err  error
+	}{
+		{data: "", err: nil},
+		{data: "x", err: nil},
+	}}
+	r1 := &exactLengthReader{body: body1, expected: 0}
+	if err := r1.Close(); !errors.Is(err, zipstream.ErrFileSizeIncorrect) {
+		t.Fatalf("expected ErrFileSizeIncorrect after (0,nil)+byte, got %v", err)
+	}
+	if !body1.closed {
+		t.Fatal("expected underlying body to be closed")
+	}
+
+	// Repeated (0, nil) without EOF must fail with io.ErrNoProgress instead of succeeding.
+	emptySteps := make([]struct {
+		data string
+		err  error
+	}, maxEmptyReads+2)
+	body2 := &scriptedBody{reads: emptySteps}
+	r2 := &exactLengthReader{body: body2, expected: 0}
+	if err := r2.Close(); !errors.Is(err, io.ErrNoProgress) {
+		t.Fatalf("expected io.ErrNoProgress on endless empty reads, got %v", err)
+	}
+
+	// After a nonzero overflow detected in Read, Close must NOT probe body.Read again.
+	body3 := &scriptedBody{reads: []struct {
+		data string
+		err  error
+	}{
+		{data: "abcd", err: nil},
+		{data: "e", err: nil},
+	}}
+	r3 := &exactLengthReader{body: body3, expected: 4}
+	buf := make([]byte, 8)
+	n, err := r3.Read(buf)
+	if n != 4 || !errors.Is(err, zipstream.ErrFileSizeIncorrect) {
+		t.Fatalf("Read got (%d, %v), want (4, ErrFileSizeIncorrect)", n, err)
+	}
+	readsBeforeClose := body3.idx
+	if err := r3.Close(); err != nil {
+		t.Fatalf("Close after recorded overflow returned unexpected error: %v", err)
+	}
+	if body3.idx != readsBeforeClose {
+		t.Fatalf("Close re-probed body.Read (%d -> %d)", readsBeforeClose, body3.idx)
+	}
 }
 
 func TestBuilderResponseCacheControlOverride(t *testing.T) {
@@ -673,14 +922,18 @@ func TestBuilderResponseCacheControlOverride(t *testing.T) {
 }
 
 func BenchmarkBuilderQueueScaling(b *testing.B) {
-	for b.Loop() {
-		builder := NewBuilder(DefaultConfig(), "bench")
-		for i := range 1000 {
-			builder.AddRaw([]byte("x"), "f/"+strconv.Itoa(i)+".txt")
-			builder.AddDirectory("d/" + strconv.Itoa(i))
-		}
-		if builder.Err() != nil {
-			b.Fatal(builder.Err())
-		}
+	for _, count := range []int{200, 1000, 2000} {
+		b.Run(strconv.Itoa(count), func(b *testing.B) {
+			for b.Loop() {
+				builder := NewBuilder(DefaultConfig(), "bench")
+				for i := range count {
+					builder.AddRaw([]byte("x"), "f/"+strconv.Itoa(i)+".txt")
+					builder.AddDirectory("d/" + strconv.Itoa(i))
+				}
+				if builder.Err() != nil {
+					b.Fatal(builder.Err())
+				}
+			}
+		})
 	}
 }

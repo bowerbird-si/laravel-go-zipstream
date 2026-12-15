@@ -61,10 +61,11 @@ func (b *Builder) CacheWriter(w io.WriteCloser) *Builder {
 
 // SaveTo writes the archive to dirPath as in PHP Builder::saveTo.
 func (b *Builder) SaveTo(ctx context.Context, dirPath string) (uint64, error) {
-	plan, err := b.prepare(b.context(ctx), false)
+	plan, err := b.prepare(b.context(ctx), false, true)
 	if err != nil {
 		return 0, err
 	}
+	defer plan.closeOpened()
 	name, err := outputBasename(plan.name)
 	if err != nil {
 		return 0, err
@@ -95,10 +96,11 @@ func (b *Builder) SaveToDiskInstance(ctx context.Context, disk *storage.Disk, di
 	if disk == nil {
 		return 0, ErrUnsupportedDisk
 	}
-	plan, err := b.prepare(b.context(ctx), false)
+	plan, err := b.prepare(b.context(ctx), false, true)
 	if err != nil {
 		return 0, err
 	}
+	defer plan.closeOpened()
 	name, err := outputBasename(plan.name)
 	if err != nil {
 		return 0, err
@@ -159,6 +161,7 @@ func (d *diskOutput) Abort() error {
 }
 
 func (b *Builder) stream(p *streamPlan, w io.Writer, dst abortableOutput, flush bool) (size uint64, err error) {
+	defer p.closeOpened()
 	if dst != nil {
 		defer func() {
 			if dst != nil {

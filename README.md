@@ -79,7 +79,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-zipstream/blob/main/d
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-57 tests · 50 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
+61 tests · 50 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

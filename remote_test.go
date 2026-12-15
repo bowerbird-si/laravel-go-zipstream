@@ -54,15 +54,19 @@ func TestIsBlockedIP(t *testing.T) {
 		"198.18.0.1", "198.51.100.1", "203.0.113.1", "239.255.255.250", "240.0.0.1", "255.255.255.255",
 		"::", "::1", "::2", "::ffff:127.0.0.1", "::ffff:100.100.100.200", "::ffff:168.63.129.16",
 		"fe80::1", "ff02::1", "fd00:ec2::254", "64:ff9b::a00:1", "64:ff9b:1::1",
-		"100::1", "100:0:0:1::1", "2001::1", "2001:2::1", "2001:10::1", "2001:20::1",
-		"2001:db8::1", "2002::1", "2620:4f:8000::1", "3fff::1", "5f00::1", "fc00::1",
+		"100::1", "100:0:0:1::1", "2001::1", "2001:2::1", "2001:10::1",
+		"2001:db8::1", "2002::1", "3fff::1", "5f00::1", "fc00::1",
 		"fec0::1", "fe80::1%zone",
 	} {
 		if !IsBlockedIP(netip.MustParseAddr(raw)) {
 			t.Errorf("allowed %s", raw)
 		}
 	}
-	for _, raw := range []string{"8.8.8.8", "::ffff:8.8.8.8", "100.128.0.1", "2001:4860:4860::8888", "2606:4700:4700::1111"} {
+	for _, raw := range []string{
+		"8.8.8.8", "::ffff:8.8.8.8", "100.128.0.1",
+		"2001:1::1", "2001:1::2", "2001:1::3", "2001:3::1", "2001:4:112::1", "2001:20::1", "2001:30::1",
+		"2001:4860:4860::8888", "2606:4700:4700::1111", "2620:4f:8000::1",
+	} {
 		if IsBlockedIP(netip.MustParseAddr(raw)) {
 			t.Errorf("blocked %s", raw)
 		}
@@ -115,6 +119,55 @@ func TestRemoteDNSPinsLiteralAndRejectsMixedAnswers(t *testing.T) {
 	}
 	if resolutions != 2 || attempts != 1 {
 		t.Fatalf("DNS resolutions %d, dial attempts %d", resolutions, attempts)
+	}
+}
+
+func TestRemoteDNSIPv6SpecialPurposePolicy(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		addr    string
+		blocked bool
+	}{
+		{name: "benchmarking_blocked", addr: "2001:2::1", blocked: true},
+		{name: "srv6_blocked", addr: "5f00::1", blocked: true},
+		{name: "amt_exception_allowed", addr: "2001:3::1", blocked: false},
+		{name: "as112_direct_allowed", addr: "2620:4f:8000::1", blocked: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ip := netip.MustParseAddr(tc.addr)
+			policy := RemotePolicy{
+				AllowRemoteURLs: true,
+				AllowedHosts:    []string{"ipv6.example"},
+				Resolver: resolverFunc(func(context.Context, string, string) ([]netip.Addr, error) {
+					return []netip.Addr{ip}, nil
+				}),
+				BaseDialer: func(_ context.Context, _, address string) (net.Conn, error) {
+					if address != "["+tc.addr+"]:443" {
+						t.Fatalf("unexpected dial address %q", address)
+					}
+					local, peer := net.Pipe()
+					peer.Close()
+					return local, nil
+				},
+			}
+			client, err := NewRemoteClient(policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer client.client.CloseIdleConnections()
+			conn, err := client.dialContext(ctx, "tcp", "ipv6.example:443")
+			if tc.blocked {
+				if !errors.Is(err, ErrRemoteBlocked) {
+					t.Fatalf("expected ErrRemoteBlocked for %s, got %v", tc.addr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("expected %s to be allowed, got %v", tc.addr, err)
+			}
+			_ = conn.Close()
+		})
 	}
 }
 

@@ -131,12 +131,28 @@ func IsBlockedIP(addr netip.Addr) bool {
 	if !addr.IsGlobalUnicast() || addr.IsPrivate() {
 		return true
 	}
+	for _, prefix := range globallyReachableIPv6Exceptions {
+		if prefix.Contains(addr) {
+			return false
+		}
+	}
 	for _, prefix := range blockedPrefixes {
 		if prefix.Contains(addr) {
 			return true
 		}
 	}
 	return false
+}
+
+// IANA IPv6 Special-Purpose globally-reachable exceptions inside 2001::/23.
+var globallyReachableIPv6Exceptions = []netip.Prefix{
+	netip.MustParsePrefix("2001:1::1/128"),
+	netip.MustParsePrefix("2001:1::2/128"),
+	netip.MustParsePrefix("2001:1::3/128"),
+	netip.MustParsePrefix("2001:3::/32"),
+	netip.MustParsePrefix("2001:4:112::/48"),
+	netip.MustParsePrefix("2001:20::/28"),
+	netip.MustParsePrefix("2001:30::/28"),
 }
 
 var blockedPrefixes = []netip.Prefix{
@@ -150,7 +166,7 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("198.51.100.0/24"),
 	netip.MustParsePrefix("203.0.113.0/24"),
 	netip.MustParsePrefix("240.0.0.0/4"),
-	// IANA IPv6 Special-Purpose non-globally-reachable ranges (RFC 6890 and updates).
+	// IANA IPv6 Special-Purpose non-globally-reachable and translation ranges.
 	netip.MustParsePrefix("::/8"),
 	netip.MustParsePrefix("64:ff9b::/96"),
 	netip.MustParsePrefix("64:ff9b:1::/48"),
@@ -159,7 +175,6 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("2001::/23"),
 	netip.MustParsePrefix("2001:db8::/32"),
 	netip.MustParsePrefix("2002::/16"),
-	netip.MustParsePrefix("2620:4f:8000::/48"),
 	netip.MustParsePrefix("3fff::/20"),
 	netip.MustParsePrefix("5f00::/16"),
 	netip.MustParsePrefix("fc00::/7"),

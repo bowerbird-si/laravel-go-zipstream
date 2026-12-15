@@ -8,9 +8,11 @@ import (
 	"io"
 	"maps"
 	"math"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	zipstream "github.com/bowerbird-si/laravel-go-zipstream"
@@ -20,6 +22,12 @@ import (
 	"go.laravel.com/web"
 )
 
+type queuedSource struct {
+	src       Source
+	metaBytes uint64
+	rawBytes  uint64
+}
+
 // Builder assembles and streams an archive as in PHP STS\ZipStream\Builder.
 // Use a builder for one download or write at a time. Fluent methods keep the
 // first setup error, which is returned by output methods and Err.
@@ -27,7 +35,7 @@ type Builder struct {
 	ctx         context.Context
 	cfg         Config
 	factory     *Factory
-	queue       *zipstream.ConflictQueue[Source]
+	queue       *zipstream.ConflictQueue[queuedSource]
 	directories []string
 	name        string
 	comment     string
@@ -49,7 +57,7 @@ func NewBuilder(cfg Config, name string) *Builder {
 }
 
 func newBuilder(ctx context.Context, cfg Config, factory *Factory, name string) *Builder {
-	q := zipstream.NewConflictQueue[Source](cfg.ConflictStrategy)
+	q := zipstream.NewConflictQueue[queuedSource](cfg.ConflictStrategy)
 	q.CaseInsensitive = cfg.CaseInsensitiveConflicts
 	return &Builder{ctx: ctx, cfg: cfg, factory: factory, queue: q, name: name}
 }
@@ -107,7 +115,7 @@ func (b *Builder) SetCaseInsensitiveConflicts(ci bool) *Builder {
 	if b.cfg.CaseInsensitiveConflicts == ci || b.err != nil {
 		return b
 	}
-	queue := zipstream.NewConflictQueue[Source](b.cfg.ConflictStrategy)
+	queue := zipstream.NewConflictQueue[queuedSource](b.cfg.ConflictStrategy)
 	queue.CaseInsensitive = ci
 	var meta, raw uint64
 	for _, dir := range b.directories {
@@ -122,16 +130,18 @@ func (b *Builder) SetCaseInsensitiveConflicts(ci bool) *Builder {
 		if !accepted {
 			continue
 		}
-		newMeta, newRaw, err := b.nextBudgets(queue.Len(), meta, raw, rawLimit, resolved, e.Value, replaced)
+		addMeta := entryMetaBytes(resolved, e.Value.src.Comment())
+		addRaw := rawSourceBytes(e.Value.src)
+		newMeta, newRaw, err := b.nextBudgets(queue.Len(), meta, raw, rawLimit, addMeta, addRaw, replaced)
 		if err != nil {
 			return b.fail(err)
 		}
-		name, ok, err := queue.Add(e.ZipPath, e.Value)
+		name, ok, err := queue.Add(e.ZipPath, queuedSource{src: e.Value.src, metaBytes: addMeta, rawBytes: addRaw})
 		if err != nil {
 			return b.fail(err)
 		}
 		if ok {
-			e.Value.SetZipPath(name)
+			e.Value.src.SetZipPath(name)
 			meta, raw = newMeta, newRaw
 		}
 	}
@@ -170,11 +180,13 @@ func (b *Builder) AddSource(src Source) *Builder {
 	if !accepted {
 		return b
 	}
-	newMeta, newRaw, err := b.nextBudgets(b.queue.Len(), b.metaBytes, b.rawBytes, b.rawLimit(), resolved, src, replaced)
+	addMeta := entryMetaBytes(resolved, src.Comment())
+	addRaw := rawSourceBytes(src)
+	newMeta, newRaw, err := b.nextBudgets(b.queue.Len(), b.metaBytes, b.rawBytes, b.rawLimit(), addMeta, addRaw, replaced)
 	if err != nil {
 		return b.fail(err)
 	}
-	finalName, ok, err := b.queue.Add(name, src)
+	finalName, ok, err := b.queue.Add(name, queuedSource{src: src, metaBytes: addMeta, rawBytes: addRaw})
 	if err != nil {
 		return b.fail(err)
 	}
@@ -230,16 +242,42 @@ func (b *Builder) AddRaw(data []byte, zipPath string, opts ...SourceOption) *Bui
 	if b.err != nil {
 		return b
 	}
-	// Pre-clone guard avoids copying payloads that exceed the maximum raw budget.
-	limit := b.rawLimit()
-	if uint64(len(data)) > limit {
-		return b.fail(zipstream.ErrLimitExceeded)
+	if zipPath == "" {
+		return b.fail(ErrFilenameMissing)
+	}
+	fo := sourceOptions("", zipPath, opts)
+	name, err := zipstream.NormalizeZipPath(fo.ZipPath(), b.cfg.ASCIIFilenames)
+	if err != nil {
+		return b.fail(err)
+	}
+	resolved, accepted, replaced, err := b.queue.PlanAdd(name)
+	if err != nil {
+		return b.fail(err)
+	}
+	if !accepted {
+		return b
+	}
+	addMeta := entryMetaBytes(resolved, fo.Comment())
+	addRaw := uint64(len(data))
+	// Plan the net charge before cloning data so over-budget payloads are never copied.
+	newMeta, newRaw, err := b.nextBudgets(b.queue.Len(), b.metaBytes, b.rawBytes, b.rawLimit(), addMeta, addRaw, replaced)
+	if err != nil {
+		return b.fail(err)
 	}
 	src, err := NewRawFile(data, zipPath, opts...)
 	if err != nil {
 		return b.fail(err)
 	}
-	return b.AddSource(src)
+	finalName, ok, err := b.queue.Add(name, queuedSource{src: src, metaBytes: addMeta, rawBytes: addRaw})
+	if err != nil {
+		return b.fail(err)
+	}
+	if ok {
+		src.SetZipPath(finalName)
+		b.metaBytes = newMeta
+		b.rawBytes = newRaw
+	}
+	return b
 }
 
 // AddReader queues a reader as a PHP FileContract source.
@@ -313,26 +351,22 @@ func rawSourceBytes(src Source) uint64 {
 
 func (b *Builder) nextBudgets(
 	fileCount int,
-	curMeta, curRaw, rawLimit uint64,
-	resolvedName string,
-	src Source,
-	replaced *zipstream.QueueEntry[Source],
+	curMeta, curRaw, rawLimit, addMeta, addRaw uint64,
+	replaced *zipstream.QueueEntry[queuedSource],
 ) (uint64, uint64, error) {
 	if replaced == nil && fileCount+len(b.directories)+1 > b.cfg.MaxEntries {
 		return 0, 0, zipstream.ErrLimitExceeded
 	}
 	var oldMeta, oldRaw uint64
 	if replaced != nil {
-		oldMeta = entryMetaBytes(replaced.ZipPath, replaced.Value.Comment())
-		oldRaw = rawSourceBytes(replaced.Value)
+		oldMeta = replaced.Value.metaBytes
+		oldRaw = replaced.Value.rawBytes
 	}
 	baseMeta := curMeta - min(curMeta, oldMeta)
-	addMeta := entryMetaBytes(resolvedName, src.Comment())
 	if addMeta > b.cfg.MaxCentralDirectoryBytes || baseMeta > b.cfg.MaxCentralDirectoryBytes-addMeta {
 		return 0, 0, zipstream.ErrLimitExceeded
 	}
 	baseRaw := curRaw - min(curRaw, oldRaw)
-	addRaw := rawSourceBytes(src)
 	if addRaw > rawLimit || baseRaw > rawLimit-addRaw {
 		return 0, 0, zipstream.ErrLimitExceeded
 	}
@@ -353,7 +387,7 @@ func (b *Builder) Files() []Source {
 	entries := b.queue.Entries()
 	result := make([]Source, 0, len(entries))
 	for _, e := range entries {
-		result = append(result, e.Value)
+		result = append(result, e.Value.src)
 	}
 	return result
 }
@@ -420,14 +454,19 @@ func (b *Builder) Response() *web.Response {
 	res.Header.Set("Cache-Control", "private, no-store")
 	res.Header.Set("Content-Transfer-Encoding", "binary")
 	return res.Then(func(r *web.Request, res *web.Response) error {
+		keepOpened := r.Method != http.MethodHead
 		var err error
-		plan, err = b.prepare(r.Context(), false)
+		plan, err = b.prepare(r.Context(), false, keepOpened)
 		if err != nil {
 			return err
 		}
 		headers, err := zipstream.HTTPHeaders(plan.name, plan.cfg.ContentDisposition, plan.cfg.ContentType)
 		if err != nil {
+			plan.closeOpened()
 			return err
+		}
+		if keepOpened && plan.hasOpened() {
+			plan.setStopAfter(context.AfterFunc(r.Context(), plan.closeOpened))
 		}
 		if res.Header.Get("Content-Disposition") == "" {
 			res.Header.Set("Content-Disposition", headers.Get("Content-Disposition"))
@@ -444,10 +483,11 @@ func (b *Builder) WriteTo(ctx context.Context, w io.Writer) (uint64, error) {
 	if isNil(w) {
 		return 0, zipstream.ErrNotWritable
 	}
-	plan, err := b.prepare(b.context(ctx), false)
+	plan, err := b.prepare(b.context(ctx), false, true)
 	if err != nil {
 		return 0, err
 	}
+	defer plan.closeOpened()
 	return b.stream(plan, w, nil, false)
 }
 
@@ -458,19 +498,20 @@ func (b *Builder) CanPredictSize(ctx context.Context) bool {
 	}
 	ctx = b.context(ctx)
 	for _, e := range b.queue.Entries() {
-		if m, set := e.Value.CompressionMethod(); set && m != zipstream.Store {
+		if m, set := e.Value.src.CompressionMethod(); set && m != zipstream.Store {
 			return false
 		}
-		if !e.Value.CanPredictSize(ctx) {
+		if !e.Value.src.CanPredictSize(ctx) {
 			return false
 		}
 	}
 	return true
 }
 
-// PredictSize calculates the exact archive length without opening payload streams.
+// PredictSize calculates the exact archive length without opening payload streams
+// (when EnableZeroHeader is false, sources with unknown seekability are probed).
 func (b *Builder) PredictSize(ctx context.Context) (uint64, error) {
-	plan, err := b.prepare(b.context(ctx), true)
+	plan, err := b.prepare(b.context(ctx), true, false)
 	if err != nil {
 		return 0, err
 	}
@@ -478,9 +519,10 @@ func (b *Builder) PredictSize(ctx context.Context) (uint64, error) {
 }
 
 type streamEntry struct {
-	name string
-	src  Source
-	opts []zipstream.FileOption
+	name   string
+	src    Source
+	opened io.ReadCloser
+	opts   []zipstream.FileOption
 	// fallback is used only for preflight when the real length is unknown.
 	fallback []zipstream.FileOption
 }
@@ -494,9 +536,56 @@ type streamPlan struct {
 	directories []string
 	predicted   bool
 	size        uint64
+	mu          sync.Mutex
+	stopAfter   func() bool
 }
 
-func (b *Builder) prepare(ctx context.Context, requirePrediction bool) (*streamPlan, error) {
+func (p *streamPlan) setStopAfter(stop func() bool) {
+	p.mu.Lock()
+	p.stopAfter = stop
+	p.mu.Unlock()
+}
+
+func (p *streamPlan) hasOpened() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for i := range p.entries {
+		if p.entries[i].opened != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *streamPlan) takeOpened(idx int) io.ReadCloser {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	rc := p.entries[idx].opened
+	p.entries[idx].opened = nil
+	return rc
+}
+
+func (p *streamPlan) closeOpened() {
+	p.mu.Lock()
+	stop := p.stopAfter
+	p.stopAfter = nil
+	var toClose []io.ReadCloser
+	for i := range p.entries {
+		if p.entries[i].opened != nil {
+			toClose = append(toClose, p.entries[i].opened)
+			p.entries[i].opened = nil
+		}
+	}
+	p.mu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	for _, rc := range toClose {
+		_ = rc.Close()
+	}
+}
+
+func (b *Builder) prepare(ctx context.Context, requirePrediction, keepOpened bool) (plan *streamPlan, err error) {
 	if b.err != nil {
 		return nil, b.err
 	}
@@ -516,14 +605,40 @@ func (b *Builder) prepare(ctx context.Context, requirePrediction bool) (*streamP
 		directories: b.Directories(),
 		predicted:   b.cfg.PredictSize && b.cfg.CompressionMethod == zipstream.Store,
 	}
+	defer func() {
+		if err != nil {
+			p.closeOpened()
+		}
+	}()
 	predictionRequested := p.predicted || requirePrediction
 	for _, e := range b.queue.Entries() {
-		file := e.Value
-		if !b.cfg.EnableZeroHeader && !sourceIsSeekable(file) {
-			return nil, zipstream.ErrStreamNotSeekable
+		file := e.Value.src
+		var opened io.ReadCloser
+		if !b.cfg.EnableZeroHeader {
+			switch sourceSeekability(file) {
+			case seekableNo:
+				return nil, zipstream.ErrStreamNotSeekable
+			case seekableUnknown:
+				rc, openErr := file.Open(ctx)
+				if openErr != nil {
+					return nil, openErr
+				}
+				if !isActuallySeekable(rc) {
+					_ = rc.Close()
+					return nil, zipstream.ErrStreamNotSeekable
+				}
+				if keepOpened {
+					opened = rc
+				} else {
+					_ = rc.Close()
+				}
+			}
 		}
 		size, known, err := file.Filesize(ctx)
 		if err != nil {
+			if opened != nil {
+				_ = opened.Close()
+			}
 			if predictionRequested {
 				err = b.predictionFailed(p, 0, err)
 			}
@@ -534,6 +649,9 @@ func (b *Builder) prepare(ctx context.Context, requirePrediction bool) (*streamP
 			method = b.cfg.CompressionMethod
 		}
 		if method != zipstream.Store && method != zipstream.Deflate || known && size < 0 {
+			if opened != nil {
+				_ = opened.Close()
+			}
 			return nil, zipstream.ErrInvalidConfig
 		}
 		canPredict := p.predicted && known && method == zipstream.Store && file.CanPredictSize(ctx)
@@ -551,7 +669,7 @@ func (b *Builder) prepare(ctx context.Context, requirePrediction bool) (*streamP
 		if known {
 			options = append(options, zipstream.ExactSize(size))
 		}
-		p.entries = append(p.entries, streamEntry{name: e.ZipPath, src: file, opts: options, fallback: fallback})
+		p.entries = append(p.entries, streamEntry{name: e.ZipPath, src: file, opened: opened, opts: options, fallback: fallback})
 	}
 	if requirePrediction && !p.predicted {
 		return nil, b.predictionFailed(p, 0, zipstream.ErrSimulationFileUnknown)
@@ -578,7 +696,7 @@ func (p *streamPlan) archive(w io.Writer, mode zipstream.OperationMode, flush bo
 	if err != nil {
 		return 0, err
 	}
-	for _, entry := range p.entries {
+	for i, entry := range p.entries {
 		opts := entry.opts
 		if mode == zipstream.ModeSimulateStrict && !p.predicted {
 			opts = entry.fallback
@@ -586,6 +704,11 @@ func (p *streamPlan) archive(w io.Writer, mode zipstream.OperationMode, flush bo
 		err := archive.AddFileFromCallback(entry.name, func() (io.ReadCloser, error) {
 			if err := p.ctx.Err(); err != nil {
 				return nil, err
+			}
+			if mode == zipstream.ModeNormal {
+				if rc := p.takeOpened(i); rc != nil {
+					return rc, nil
+				}
 			}
 			return entry.src.Open(p.ctx)
 		}, opts...)
