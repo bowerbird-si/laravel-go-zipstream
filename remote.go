@@ -375,3 +375,9 @@ func (b *remoteBody) Close() error {
 	}
 	return nil
 }
+
+// CheckURL validates a PHP HttpFile URL against the client's policy without
+// a network request. DNS targets are checked independently at connection time.
+func (c *RemoteClient) CheckURL(rawURL string) (*url.URL, error) {
+	return ValidateRemoteURL(rawURL, c.policy)
+}

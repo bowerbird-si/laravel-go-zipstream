@@ -118,3 +118,9 @@ func (q *ConflictQueue[T]) uniqueZipPath(zipPath string) (string, int) {
 		}
 	}
 }
+
+// Has reports whether the normalized ZIP path is queued, as in STS\ZipStream\Queue::has.
+func (q *ConflictQueue[T]) Has(zipPath string) bool {
+	_, exists := q.index[q.key(zipPath)]
+	return exists
+}

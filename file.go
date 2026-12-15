@@ -118,11 +118,27 @@ type AtomicFile struct {
 // CreateAtomicFile opens temporary output in the destination directory.
 // When allowedRoots is nonempty, the destination must lie inside one of those roots.
 func CreateAtomicFile(path string, allowedRoots []string) (*AtomicFile, error) {
+	return createAtomicFile(path, allowedRoots, false)
+}
+
+// CreateAtomicFileWithParents creates the destination directories for PHP
+// Builder::cache and Builder::saveTo, within allowedRoots when configured.
+func CreateAtomicFileWithParents(path string, allowedRoots []string) (*AtomicFile, error) {
+	return createAtomicFile(path, allowedRoots, true)
+}
+
+func createAtomicFile(path string, allowedRoots []string, parents bool) (*AtomicFile, error) {
 	if path == "" || strings.ContainsRune(path, 0) || strings.HasSuffix(path, string(filepath.Separator)) {
 		return nil, failure("create atomic file", ErrNotWritable, "invalid destination path", nil)
 	}
 	if len(allowedRoots) == 0 {
-		dir, err := os.OpenRoot(filepath.Dir(path))
+		parent := filepath.Dir(path)
+		if parents {
+			if err := os.MkdirAll(parent, 0700); err != nil {
+				return nil, failure("create destination directory", ErrNotWritable, "", err)
+			}
+		}
+		dir, err := os.OpenRoot(parent)
 		if err != nil {
 			return nil, failure("open destination directory", ErrNotWritable, "", err)
 		}
@@ -133,7 +149,14 @@ func CreateAtomicFile(path string, allowedRoots []string) (*AtomicFile, error) {
 		if err != nil {
 			return nil, failure("open allowed root", ErrPathNotAllowed, "", err)
 		}
-		dir, err := tree.OpenRoot(filepath.Dir(name))
+		parent := filepath.Dir(name)
+		if parents {
+			if err := tree.MkdirAll(parent, 0700); err != nil {
+				_ = tree.Close()
+				return nil, failure("create destination directory", ErrNotWritable, "", err)
+			}
+		}
+		dir, err := tree.OpenRoot(parent)
 		_ = tree.Close()
 		if err != nil {
 			return nil, failure("open destination directory", ErrNotWritable, "", err)
