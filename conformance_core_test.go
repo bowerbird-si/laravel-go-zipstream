@@ -649,3 +649,48 @@ func TestCoreZIP64ArchiveEndRecords(t *testing.T) {
 		t.Fatalf("expected overflow with ZIP64 disabled: %v", err)
 	}
 }
+
+func TestCoreDeflateLevelsDiffer(t *testing.T) {
+	payload := bytes.Repeat([]byte("zipstream deflate level verification payload 0123456789\n"), 200)
+	clock := func() time.Time { return time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC) }
+	encode := func(level int) []byte {
+		var out bytes.Buffer
+		s, err := New(&out, WithDefaultCompressionMethod(Deflate), WithDefaultDeflateLevel(level), WithClock(clock))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AddFile("sample.txt", payload); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.Finish(); err != nil {
+			t.Fatal(err)
+		}
+		r, err := zip.NewReader(bytes.NewReader(out.Bytes()), int64(out.Len()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rc, err := r.File[0].Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("level %d roundtrip failed: %v", level, err)
+		}
+		return out.Bytes()
+	}
+
+	level0 := encode(0)
+	level1 := encode(1)
+	level9 := encode(9)
+	if len(level0) < len(payload) {
+		t.Fatalf("level 0 unexpectedly shrank payload: %d < %d", len(level0), len(payload))
+	}
+	if len(level9) >= len(level0) || len(level9) >= len(payload)/4 {
+		t.Fatalf("level 9 did not compress repetitive payload: level9=%d level0=%d payload=%d", len(level9), len(level0), len(payload))
+	}
+	if bytes.Equal(level0, level1) || bytes.Equal(level0, level9) {
+		t.Fatal("level 0 output matched compressed level output")
+	}
+}

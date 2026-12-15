@@ -15,7 +15,11 @@ func FilterFilename(name string) (string, error) {
 	if !safeZipPath(name) || len(name) > max16 {
 		return "", failure("filter filename", ErrInvalidFileName, "", nil)
 	}
-	return windowsCharacters.Replace(name), nil
+	filtered := windowsCharacters.Replace(name)
+	if !safeZipPath(filtered) || len(filtered) > max16 {
+		return "", failure("filter filename", ErrInvalidFileName, "", nil)
+	}
+	return filtered, nil
 }
 
 func asciiLetter(b byte) bool {
@@ -58,17 +62,18 @@ func hasUnsafeSegmentName(part string) bool {
 		return true
 	}
 	stem, _, _ := strings.Cut(part, ".")
+	stem = strings.TrimRight(stem, " ")
 	return isWindowsDeviceName(stem)
 }
 
 func isWindowsDeviceName(stem string) bool {
-	if len(stem) < 3 || len(stem) > 4 {
-		return false
-	}
-	switch strings.ToUpper(stem) {
-	case "CON", "PRN", "AUX", "NUL",
+	upper := strings.ToUpper(stem)
+	switch upper {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
 		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
-		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		"COM\u00b9", "COM\u00b2", "COM\u00b3",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+		"LPT\u00b9", "LPT\u00b2", "LPT\u00b3":
 		return true
 	default:
 		return false

@@ -301,7 +301,11 @@ func (s *Stream) process(e entry, in input) (cd zipRecord, err error) {
 	if in.close != nil {
 		defer func() {
 			if closeErr := in.close(); err == nil && closeErr != nil {
-				err = failure("close entry source", ErrFileNotReadable, "", closeErr)
+				if errors.Is(closeErr, ErrFileSizeIncorrect) {
+					err = failure("close entry source", ErrFileSizeIncorrect, "", closeErr)
+				} else {
+					err = failure("close entry source", ErrFileNotReadable, "", closeErr)
+				}
 			}
 		}()
 	}
@@ -468,6 +472,9 @@ func (s *Stream) readPayload(e entry, r io.Reader, out io.Writer) (fileStats, er
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
 				break
+			}
+			if errors.Is(readErr, ErrFileSizeIncorrect) {
+				return fileStats{}, failure("read entry", ErrFileSizeIncorrect, "", readErr)
 			}
 			return fileStats{}, failure("read entry", ErrFileNotReadable, "", readErr)
 		}

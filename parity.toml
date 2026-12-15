@@ -48,6 +48,7 @@ status = "covered"
 core = true
 tests = [
   "conformance_core_test.go::TestCoreArchiveFixtures",
+  "conformance_core_test.go::TestCoreDeflateLevelsDiffer",
   "testdata/conformance/zipstream-core.json#core-single-deflate-default",
   "testdata/conformance/zipstream-core.json#core-single-deflate-no-zero-header",
   "testdata/conformance/zipstream-core.json#core-deflate-levels",
@@ -133,14 +134,16 @@ tests = [
 [[ability]]
 id = "core.dos_timestamp"
 upstream = "ZipStream Time::dateTimeToDosTime() encodes UTC timestamps to MS-DOS date/time and rejects dates before 1980-01-01"
-status = "covered"
+status = "diverged"
 core = true
+reason = "Encodes 1980..2107 timestamps identically to PHP and rejects pre-1980 timestamps, and also rejects years after 2107 with ErrDOSTimeOverflow rather than overflowing the 7-bit MS-DOS year field."
 tests = [
   "conformance_core_test.go::TestCoreArchiveFixtures",
   "testdata/conformance/zipstream-core.json#core-dos-time-minimum",
   "testdata/conformance/zipstream-core.json#core-dos-time-odd-second",
   "conformance_core_test.go::TestCoreErrorFixtures",
   "testdata/conformance/zipstream-core.json#core-dos-time-overflow",
+  "helpers_test.go::TestDateTimeToDOSTime",
 ]
 
 [[ability]]
@@ -174,7 +177,7 @@ id = "core.http_headers"
 upstream = "ZipStream HTTP headers: Content-Type, RFC 5987 Content-Disposition filename sanitization, Pragma, Cache-Control, Content-Transfer-Encoding"
 status = "diverged"
 core = true
-reason = "Go emits Cache-Control: private, no-store and omits Pragma: public by default so shared caches never store authenticated downloads; Content-Type, RFC 5987 Content-Disposition, and Content-Transfer-Encoding match PHP."
+reason = "Go emits Cache-Control: private, no-store and omits Pragma: public by default so shared caches never store authenticated downloads, and core Stream requires opting in to SendHTTPHeaders (Builder.Response() always sets HTTP headers); Content-Type, RFC 5987 Content-Disposition, and Content-Transfer-Encoding match PHP."
 tests = [
   "conformance_core_test.go::TestCoreHeaderFixtures",
   "testdata/conformance/zipstream-core.json#core-http-headers-default",
@@ -196,7 +199,7 @@ id = "core.entry_name_sanitization"
 upstream = "ZipStream File::filterFilename() strips leading slashes and replaces Windows-illegal characters"
 status = "diverged"
 core = true
-reason = "Go strips leading slashes and replaces Windows-illegal characters, and rejects traversal segments, drive prefixes, control bytes, trailing dots/spaces, and Windows reserved device names."
+reason = "Go strips leading slashes and replaces Windows-illegal characters, and rejects traversal segments, drive prefixes, control bytes, trailing dots/spaces, and Windows reserved device names (including CONIN$, CONOUT$, superscript COM/LPT digits, and space-padded stems)."
 tests = [
   "conformance_core_test.go::TestCoreArchiveFixtures",
   "testdata/conformance/zipstream-core.json#core-filename-filter-leading-slashes",

@@ -47,11 +47,11 @@ return laravelzipstream.Create(r.Context(), "package.zip").
 | `Builder::canPredictZipSize()` | `Builder.CanPredictSize(ctx)` / `PredictSize(ctx)` |
 | `Builder::response()` / `toResponse($req)` | `Builder.Response()` |
 | `Builder::saveTo($dir)` / `saveToDisk($disk, $dir)` | `Builder.SaveTo(ctx, dir)` / `SaveToDisk(ctx, disk, dir)` |
-| `Builder::cache($path)` / `cacheToDisk($disk, $path)` | `Builder.Cache(path)` / `CacheToDisk(disk, path)` |
+| `Builder::cache($path)` / `cacheToDisk($disk, $path)` / `hasCache()` | `Builder.Cache(path)` / `CacheToDisk(disk, path)` / `CacheWriter(w)` / `HasCache()` |
 | `Builder::then($fn)` | `Builder.Then(fn)` |
 | `Zip::extend($class)` | `laravelzipstream.Extend(ctx, resolver)` or `Config.Resolvers` |
 | `ZipStreaming`, `ZipStreamed`, `ZipSizePredictionFailed` | `laravelzipstream.ZipStreaming`, `ZipStreamed`, `ZipSizePredictionFailed` |
-| `new ZipStream(...)` | `zipstream.New(w, opts...)` |
+| `new ZipStream(...)` / `addFileFromPsr7Stream` / `flushOutput` | `zipstream.New(w, opts...)` / `AddFileFromReader` / `AddFileFromCallback` / `WithFlushOutput(true)` |
 | `OperationMode::NORMAL` / `SIMULATE_STRICT` / `SIMULATE_LAX` | `zipstream.ModeNormal` / `ModeSimulateStrict` / `ModeSimulateLax` |
 | `CompressionMethod::STORE` / `DEFLATE` | `zipstream.Store` / `zipstream.Deflate` |
 | `FilenameMissingException` | `laravelzipstream.ErrFilenameMissing` |
@@ -65,11 +65,20 @@ return laravelzipstream.Create(r.Context(), "package.zip").
 
 ### Entry-name traversal checks (`core.entry_name_sanitization`)
 
-`zipstream.FilterFilename` and `zipstream.NormalizeZipPath` strip leading `/` and replace Windows-illegal characters (`\ : * ? " < > |`) with `_`, and reject empty names, `.` or `..` segments across `/` and `\`, Windows drive prefixes (`C:`), trailing dots or spaces, Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`9`, `LPT1`-`9`), NUL bytes, and ASCII control characters with `zipstream.ErrInvalidFileName`. Normalize or validate user-supplied paths before passing them to the builder.
+`zipstream.FilterFilename` and `zipstream.NormalizeZipPath` strip leading `/` and replace Windows-illegal characters (`\ : * ? " < > |`) with `_`, and reject empty names, `.` or `..` segments across `/` and `\`, Windows drive prefixes (`C:`), trailing dots or spaces, Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`-`9`, `LPT1`-`9`, superscript `COM¹`-`³`/`LPT¹`-`³`, and space-padded stems), NUL bytes, and ASCII control characters with `zipstream.ErrInvalidFileName`. Normalize or validate user-supplied paths before passing them to the builder.
 
 ### Private HTTP cache headers (`core.http_headers`)
 
-`zipstream.HTTPHeaders` and `Builder.Response()` default to `Cache-Control: private, no-store` and omit `Pragma: public` so shared caches do not store authenticated downloads. Override `Cache-Control` via `Response.WithHeader` when serving intentionally public archives.
+`zipstream.HTTPHeaders` and `Builder.Response()` default to `Cache-Control: private, no-store` and omit `Pragma: public` so shared caches do not store authenticated downloads, and the core `zipstream.New` requires opting in to `WithSendHTTPHeaders(true)` (while `Builder.Response()` always sets HTTP headers). Override `Cache-Control` via `Response().WithHeader("Cache-Control", ...)` when serving intentionally public archives.
+
+### MS-DOS timestamp upper bound (`core.dos_timestamp`)
+
+`DateTimeToDOSTime` matches PHP for timestamps from `1980-01-01 00:00:00 UTC` through `2107-12-31 23:59:59`, and returns `zipstream.ErrDOSTimeOverflow` for years after `2107` instead of overflowing the 7-bit MS-DOS year field.
+
+### Go-idiomatic builder and core API differences
+
+- **Initial file lists and PSR-7 streams:** Pass entries fluently with `Add`, `AddRaw`, `AddLocalFile`, `AddFromDisk`, `AddReader`, and `AddCallback` instead of PHP associative arrays or PSR-7 `StreamInterface`. Writable targets use `io.Writer` (`WriteTo`) and `io.WriteCloser` (`CacheWriter`).
+- **ASCII transliteration and fingerprints:** `ToASCII` covers a standard-library subset of Latin, Greek, and Cyrillic transliterations. `Builder.Fingerprint` matches PHP's MD5 algorithm for raw/local entries and scalar metadata, breaking ties on equal metadata values by key and using `diskName:sourcePath` keys for `DiskFile` entries; for security-sensitive shared cache keys, include authorization scope and content digests rather than relying on the compatibility fingerprint alone.
 
 ### Remote HTTP sources (`builder.add_remote_http`)
 

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -108,16 +109,35 @@ func (b *Builder) SetCaseInsensitiveConflicts(ci bool) *Builder {
 	}
 	queue := zipstream.NewConflictQueue[Source](b.cfg.ConflictStrategy)
 	queue.CaseInsensitive = ci
+	var meta, raw uint64
+	for _, dir := range b.directories {
+		meta += directoryMetaBytes(dir)
+	}
+	rawLimit := b.rawLimit()
 	for _, e := range b.queue.Entries() {
-		name, accepted, err := queue.Add(e.ZipPath, e.Value)
+		resolved, accepted, replaced, err := queue.PlanAdd(e.ZipPath)
 		if err != nil {
 			return b.fail(err)
 		}
-		if accepted {
+		if !accepted {
+			continue
+		}
+		newMeta, newRaw, err := b.nextBudgets(queue.Len(), meta, raw, rawLimit, resolved, e.Value, replaced)
+		if err != nil {
+			return b.fail(err)
+		}
+		name, ok, err := queue.Add(e.ZipPath, e.Value)
+		if err != nil {
+			return b.fail(err)
+		}
+		if ok {
 			e.Value.SetZipPath(name)
+			meta, raw = newMeta, newRaw
 		}
 	}
 	b.queue = queue
+	b.metaBytes = meta
+	b.rawBytes = raw
 	b.cfg.CaseInsensitiveConflicts = ci
 	return b
 }
@@ -143,16 +163,25 @@ func (b *Builder) AddSource(src Source) *Builder {
 	if err != nil {
 		return b.fail(err)
 	}
-	if err := b.checkQueueBudget(name, src.Comment()); err != nil {
-		return b.fail(err)
-	}
-	name, accepted, err := b.queue.Add(name, src)
+	resolved, accepted, replaced, err := b.queue.PlanAdd(name)
 	if err != nil {
 		return b.fail(err)
 	}
-	if accepted {
-		src.SetZipPath(name)
-		b.recomputeBudgets()
+	if !accepted {
+		return b
+	}
+	newMeta, newRaw, err := b.nextBudgets(b.queue.Len(), b.metaBytes, b.rawBytes, b.rawLimit(), resolved, src, replaced)
+	if err != nil {
+		return b.fail(err)
+	}
+	finalName, ok, err := b.queue.Add(name, src)
+	if err != nil {
+		return b.fail(err)
+	}
+	if ok {
+		src.SetZipPath(finalName)
+		b.metaBytes = newMeta
+		b.rawBytes = newRaw
 	}
 	return b
 }
@@ -201,12 +230,9 @@ func (b *Builder) AddRaw(data []byte, zipPath string, opts ...SourceOption) *Bui
 	if b.err != nil {
 		return b
 	}
-	limit := b.cfg.MaxRawBytes
-	if b.cfg.MaxArchiveBytes != 0 && b.cfg.MaxArchiveBytes < limit {
-		limit = b.cfg.MaxArchiveBytes
-	}
-	n := uint64(len(data))
-	if n > limit || b.rawBytes > limit-n {
+	// Pre-clone guard avoids copying payloads that exceed the maximum raw budget.
+	limit := b.rawLimit()
+	if uint64(len(data)) > limit {
 		return b.fail(zipstream.ErrLimitExceeded)
 	}
 	src, err := NewRawFile(data, zipPath, opts...)
@@ -246,47 +272,71 @@ func (b *Builder) AddDirectory(name string) *Builder {
 	if err != nil {
 		return b.fail(err)
 	}
-	dirName := name
-	if !strings.HasSuffix(dirName, "/") {
-		dirName += "/"
+	if b.queue.Len()+len(b.directories)+1 > b.cfg.MaxEntries {
+		return b.fail(zipstream.ErrLimitExceeded)
 	}
-	if err := b.checkQueueBudget(dirName, ""); err != nil {
-		return b.fail(err)
+	dirBytes := directoryMetaBytes(name)
+	if dirBytes > b.cfg.MaxCentralDirectoryBytes || b.metaBytes > b.cfg.MaxCentralDirectoryBytes-dirBytes {
+		return b.fail(zipstream.ErrLimitExceeded)
 	}
 	b.directories = append(b.directories, name)
-	b.recomputeBudgets()
+	b.metaBytes += dirBytes
 	return b
 }
 
-func (b *Builder) checkQueueBudget(name, comment string) error {
-	addsEntry := !b.queue.Has(name) || b.cfg.ConflictStrategy == zipstream.ConflictRename
-	if addsEntry && len(b.queue.Entries())+len(b.directories)+1 > b.cfg.MaxEntries {
-		return zipstream.ErrLimitExceeded
+func (b *Builder) rawLimit() uint64 {
+	limit := b.cfg.MaxRawBytes
+	if b.cfg.MaxArchiveBytes != 0 && b.cfg.MaxArchiveBytes < limit {
+		limit = b.cfg.MaxArchiveBytes
 	}
-	entryBytes := uint64(46 + len(name) + len(comment))
-	if entryBytes > b.cfg.MaxCentralDirectoryBytes || (addsEntry && b.metaBytes > b.cfg.MaxCentralDirectoryBytes-entryBytes) {
-		return zipstream.ErrLimitExceeded
-	}
-	return nil
+	return limit
 }
 
-func (b *Builder) recomputeBudgets() {
-	var meta, raw uint64
-	for _, e := range b.queue.Entries() {
-		meta += uint64(46 + len(e.ZipPath) + len(e.Value.Comment()))
-		if rf, ok := e.Value.(*RawFile); ok {
-			raw += uint64(len(rf.data))
-		}
+func directoryMetaBytes(dir string) uint64 {
+	extra := len(dir)
+	if !strings.HasSuffix(dir, "/") {
+		extra++
 	}
-	for _, dir := range b.directories {
-		extra := len(dir)
-		if !strings.HasSuffix(dir, "/") {
-			extra++
-		}
-		meta += uint64(46 + extra)
+	return uint64(46 + extra)
+}
+
+func entryMetaBytes(name, comment string) uint64 {
+	return uint64(46 + len(name) + len(comment))
+}
+
+func rawSourceBytes(src Source) uint64 {
+	if rf, ok := src.(*RawFile); ok {
+		return uint64(len(rf.data))
 	}
-	b.metaBytes = meta
-	b.rawBytes = raw
+	return 0
+}
+
+func (b *Builder) nextBudgets(
+	fileCount int,
+	curMeta, curRaw, rawLimit uint64,
+	resolvedName string,
+	src Source,
+	replaced *zipstream.QueueEntry[Source],
+) (uint64, uint64, error) {
+	if replaced == nil && fileCount+len(b.directories)+1 > b.cfg.MaxEntries {
+		return 0, 0, zipstream.ErrLimitExceeded
+	}
+	var oldMeta, oldRaw uint64
+	if replaced != nil {
+		oldMeta = entryMetaBytes(replaced.ZipPath, replaced.Value.Comment())
+		oldRaw = rawSourceBytes(replaced.Value)
+	}
+	baseMeta := curMeta - min(curMeta, oldMeta)
+	addMeta := entryMetaBytes(resolvedName, src.Comment())
+	if addMeta > b.cfg.MaxCentralDirectoryBytes || baseMeta > b.cfg.MaxCentralDirectoryBytes-addMeta {
+		return 0, 0, zipstream.ErrLimitExceeded
+	}
+	baseRaw := curRaw - min(curRaw, oldRaw)
+	addRaw := rawSourceBytes(src)
+	if addRaw > rawLimit || baseRaw > rawLimit-addRaw {
+		return 0, 0, zipstream.ErrLimitExceeded
+	}
+	return baseMeta + addMeta, baseRaw + addRaw, nil
 }
 
 // Has reports whether a normalized file path is queued, as in PHP Builder::has.
@@ -310,6 +360,9 @@ func (b *Builder) Files() []Source {
 
 // Directories returns a copy of PHP Builder::getDirectories.
 func (b *Builder) Directories() []string { return slices.Clone(b.directories) }
+
+// HasCache reports whether a cache target has been attached, as in PHP Builder::hasCache.
+func (b *Builder) HasCache() bool { return b.cache != nil }
 
 // Then sets the PHP Builder::then callback to run after output succeeds.
 func (b *Builder) Then(fn func(ctx context.Context, size uint64)) *Builder { b.then = fn; return b }
@@ -359,10 +412,14 @@ func dispatch(ctx context.Context, value any) error {
 // Use it from a route, for example return Create(r.Context(), "reports").Response().
 func (b *Builder) Response() *web.Response {
 	var plan *streamPlan
-	return web.Stream(func(w io.Writer) error {
+	res := web.Stream(func(w io.Writer) error {
 		_, err := b.stream(plan, w, nil, true)
 		return err
-	}).Then(func(r *web.Request, res *web.Response) error {
+	})
+	res.Header.Set("Content-Type", "application/x-zip")
+	res.Header.Set("Cache-Control", "private, no-store")
+	res.Header.Set("Content-Transfer-Encoding", "binary")
+	return res.Then(func(r *web.Request, res *web.Response) error {
 		var err error
 		plan, err = b.prepare(r.Context(), false)
 		if err != nil {
@@ -372,13 +429,12 @@ func (b *Builder) Response() *web.Response {
 		if err != nil {
 			return err
 		}
-		for name, values := range headers {
-			res.Header[name] = values
+		if res.Header.Get("Content-Disposition") == "" {
+			res.Header.Set("Content-Disposition", headers.Get("Content-Disposition"))
 		}
-		if plan.predicted {
+		if plan.predicted && plan.size <= math.MaxInt64 {
 			res.Header.Set("Content-Length", strconv.FormatUint(plan.size, 10))
 		}
-		res.Header.Set("X-Accel-Buffering", "no")
 		return nil
 	})
 }
@@ -463,6 +519,9 @@ func (b *Builder) prepare(ctx context.Context, requirePrediction bool) (*streamP
 	predictionRequested := p.predicted || requirePrediction
 	for _, e := range b.queue.Entries() {
 		file := e.Value
+		if !b.cfg.EnableZeroHeader && !sourceIsSeekable(file) {
+			return nil, zipstream.ErrStreamNotSeekable
+		}
 		size, known, err := file.Filesize(ctx)
 		if err != nil {
 			if predictionRequested {

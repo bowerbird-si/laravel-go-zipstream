@@ -3,9 +3,9 @@
 package zipstream
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
-	"strings"
 )
 
 const (
@@ -13,8 +13,19 @@ const (
 	max32             = math.MaxUint32
 	centralHeaderSize = 46
 	localHeaderSize   = 30
-	eocdSignature     = "PK\x05\x06"
 )
+
+var eocdSignatureBytes = []byte("PK\x05\x06")
+
+func commentHasAmbiguousEOCD(comment string) bool {
+	if len(comment) > max16 {
+		return true
+	}
+	buf := make([]byte, 0, 2+len(comment))
+	buf = binary.LittleEndian.AppendUint16(buf, uint16(len(comment)))
+	buf = append(buf, comment...)
+	return bytes.Contains(buf, eocdSignatureBytes)
+}
 
 type zipRecord []byte
 
@@ -148,9 +159,6 @@ func endRecords(count, directoryStart, directorySize uint64, comment string, ena
 	if len(comment) > max16 {
 		return nil, failure("end of central directory", ErrOverflow, "comment exceeds 65535 bytes", nil)
 	}
-	if strings.Contains(comment, eocdSignature) {
-		return nil, failure("end of central directory", ErrInvalidConfig, "archive comment contains EOCD signature", nil)
-	}
 	if count >= max16 || directoryStart >= max32 || directorySize >= max32 {
 		if !enableZip64 || directorySize > math.MaxUint64-directoryStart {
 			return nil, failure("end of central directory", ErrOverflow, "", nil)
@@ -160,7 +168,12 @@ func endRecords(count, directoryStart, directorySize uint64, comment string, ena
 		r = r.u32(0x07064b50, 0).u64(directoryStart + directorySize).u32(1)
 	}
 	n := uint16(min(count, max16))
-	r = r.u32(0x06054b50).u16(0, 0, n, n)
-	r = r.u32(uint32(min(directorySize, max32)), uint32(min(directoryStart, max32))).u16(uint16(len(comment)))
-	return append(r, comment...), nil
+	eocd := make(zipRecord, 0, 22+len(comment))
+	eocd = eocd.u32(0x06054b50).u16(0, 0, n, n)
+	eocd = eocd.u32(uint32(min(directorySize, max32)), uint32(min(directoryStart, max32))).u16(uint16(len(comment)))
+	eocd = append(eocd, comment...)
+	if bytes.Contains(eocd[4:], eocdSignatureBytes) {
+		return nil, failure("end of central directory", ErrInvalidConfig, "ambiguous EOCD signature in record or comment", nil)
+	}
+	return append(r, eocd...), nil
 }

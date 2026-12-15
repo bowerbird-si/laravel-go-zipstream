@@ -457,3 +457,230 @@ func TestBuilderMemoryBudgetsAndReservedOutputNames(t *testing.T) {
 		}
 	}
 }
+
+func TestBuilderQueueBudgetsReplaceRenameDirAndRawSource(t *testing.T) {
+	// ConflictReplace must check net metadata bytes before mutating the queue.
+	cfg := DefaultConfig()
+	cfg.ConflictStrategy = zipstream.ConflictReplace
+	cfg.MaxCentralDirectoryBytes = 1024
+	b := NewBuilder(cfg, "replace").
+		AddRaw([]byte("a"), "file.txt", WithSourceComment(strings.Repeat("a", 500))).
+		AddRaw([]byte("b"), "other.txt", WithSourceComment(strings.Repeat("b", 400)))
+	if b.Err() != nil {
+		t.Fatalf("unexpected setup error: %v", b.Err())
+	}
+	b.AddRaw([]byte("c"), "file.txt", WithSourceComment(strings.Repeat("c", 600)))
+	if !errors.Is(b.Err(), zipstream.ErrLimitExceeded) {
+		t.Fatalf("replace over metadata budget: got %v, want ErrLimitExceeded", b.Err())
+	}
+
+	// ConflictRename must check final suffixed name length.
+	renCfg := DefaultConfig()
+	renCfg.ConflictStrategy = zipstream.ConflictRename
+	renCfg.MaxCentralDirectoryBytes = 1024
+	rb := NewBuilder(renCfg, "rename").
+		AddRaw([]byte("a"), "a.txt", WithSourceComment(strings.Repeat("x", 458))).
+		AddRaw([]byte("b"), "a.txt", WithSourceComment(strings.Repeat("y", 464)))
+	if !errors.Is(rb.Err(), zipstream.ErrLimitExceeded) {
+		t.Fatalf("rename over metadata budget: got %v, want ErrLimitExceeded", rb.Err())
+	}
+
+	// AddDirectory always charges +1 entry even when a file shares its name.
+	dirCfg := DefaultConfig()
+	dirCfg.MaxEntries = 1
+	db := NewBuilder(dirCfg, "dirs").AddRaw([]byte("a"), "docs").AddDirectory("docs")
+	if !errors.Is(db.Err(), zipstream.ErrLimitExceeded) {
+		t.Fatalf("directory over MaxEntries: got %v, want ErrLimitExceeded", db.Err())
+	}
+
+	// AddSource enforces MaxRawBytes for built-in *RawFile too.
+	rawCfg := DefaultConfig()
+	rawCfg.MaxRawBytes = 5
+	rf, err := NewRawFile([]byte("123456"), "big.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sb := NewBuilder(rawCfg, "rawsrc").AddSource(rf); !errors.Is(sb.Err(), zipstream.ErrLimitExceeded) {
+		t.Fatalf("AddSource(*RawFile) over MaxRawBytes: got %v, want ErrLimitExceeded", sb.Err())
+	}
+
+	// Linear scaling sanity check for 2000 files and 2000 directories.
+	scale := NewBuilder(DefaultConfig(), "scale")
+	for i := range 2000 {
+		scale.AddRaw([]byte("x"), "f/"+strconv.Itoa(i)+".txt")
+		scale.AddDirectory("d/" + strconv.Itoa(i))
+	}
+	if scale.Err() != nil || len(scale.Files()) != 2000 || len(scale.Directories()) != 2000 {
+		t.Fatalf("scaling failed: err=%v files=%d dirs=%d", scale.Err(), len(scale.Files()), len(scale.Directories()))
+	}
+}
+
+func TestBuilderHTTPChunkedOverflowRejected(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		headLen  string
+		bodyData string
+	}{
+		{name: "nonzero_understated", headLen: "4", bodyData: "12345"},
+		{name: "zero_understated", headLen: "0", bodyData: "1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodHead {
+					w.Header().Set("Content-Length", tc.headLen)
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				// Force chunked transfer encoding with no Content-Length header.
+				w.(http.Flusher).Flush()
+				_, _ = io.WriteString(w, tc.bodyData)
+			}))
+			defer server.Close()
+
+			policy := zipstream.RemotePolicy{
+				AllowRemoteURLs:   true,
+				AllowInsecureHTTP: true,
+				AllowPrivateIPs:   true,
+			}
+			client, err := zipstream.NewRemoteClient(policy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			httpSrc, err := NewHTTPFile(server.URL+"/file.bin", "file.bin", client)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			cachePath := filepath.Join(t.TempDir(), "cache.zip")
+			if err := os.WriteFile(cachePath, []byte("original"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			b := NewBuilder(DefaultConfig(), "overflow").AddSource(httpSrc).Cache(cachePath)
+			if !b.HasCache() {
+				t.Fatal("expected HasCache to be true")
+			}
+			if _, err := b.WriteTo(context.Background(), io.Discard); !errors.Is(err, zipstream.ErrFileSizeIncorrect) {
+				t.Fatalf("expected ErrFileSizeIncorrect, got %v", err)
+			}
+			got, err := os.ReadFile(cachePath)
+			if err != nil || string(got) != "original" {
+				t.Fatalf("cache was corrupted on overflow: %q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestBuilderPanicCleansUpLocalAndDiskCache(t *testing.T) {
+	// Local atomic cache must preserve existing file and leave no temp files on panic.
+	dir := t.TempDir()
+	cachePath := filepath.Join(dir, "existing.zip")
+	if err := os.WriteFile(cachePath, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	panicked := false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		_, _ = NewBuilder(DefaultConfig(), "panic-local").
+			AddCallback(func(context.Context) (io.ReadCloser, error) {
+				panic("boom")
+			}, "boom.txt").
+			Cache(cachePath).
+			WriteTo(context.Background(), io.Discard)
+	}()
+	if !panicked {
+		t.Fatal("expected callback panic")
+	}
+	got, err := os.ReadFile(cachePath)
+	if err != nil || string(got) != "keep" {
+		t.Fatalf("existing cache altered after panic: %q, %v", got, err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("leftover temp files after panic: %v, %v", entries, err)
+	}
+
+	// Disk cache pipe goroutine must exit cleanly on panic without blocking.
+	diskRoot := t.TempDir()
+	disk, err := storage.New(config.Filesystems{
+		Default: "local",
+		Disks:   map[string]config.Disk{"local": config.LocalDisk{Root: diskRoot}},
+	}, diskRoot, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	panicked = false
+	func() {
+		defer func() {
+			if recover() != nil {
+				panicked = true
+			}
+		}()
+		_, _ = NewBuilder(DefaultConfig(), "panic-disk").
+			AddCallback(func(context.Context) (io.ReadCloser, error) {
+				panic("boom-disk")
+			}, "boom.txt").
+			CacheToDiskInstance(disk, "out.zip").
+			WriteTo(context.Background(), io.Discard)
+	}()
+	if !panicked {
+		t.Fatal("expected disk callback panic")
+	}
+	exists, err := disk.Exists(context.Background(), "out.zip")
+	if err != nil || exists {
+		t.Fatalf("disk cache should not exist after panic: exists=%t err=%v", exists, err)
+	}
+}
+
+func TestBuilderNonSeekableRejectedWhenZeroHeaderDisabled(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.EnableZeroHeader = false
+	b := NewBuilder(cfg, "noseek").AddCallback(func(context.Context) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("abc")), nil
+	}, "a.txt", WithSourceFilesize(3))
+	if _, err := b.PredictSize(context.Background()); !errors.Is(err, zipstream.ErrStreamNotSeekable) {
+		t.Fatalf("PredictSize with non-seekable + EnableZeroHeader=false: got %v, want ErrStreamNotSeekable", err)
+	}
+
+	app := newTestApp(t, func(r *routing.Router, _ *config.Config) {
+		r.Get("/noseek", func(r *web.Request) *web.Response {
+			return Create(r.Context(), "noseek").
+				AddCallback(func(context.Context) (io.ReadCloser, error) {
+					return io.NopCloser(strings.NewReader("abc")), nil
+				}, "a.txt", WithSourceFilesize(3)).
+				Response()
+		})
+	}, func(c *Config) { c.EnableZeroHeader = false })
+	app.Get("/api/noseek").AssertStatus(http.StatusInternalServerError)
+}
+
+func TestBuilderResponseCacheControlOverride(t *testing.T) {
+	app := newTestApp(t, func(r *routing.Router, _ *config.Config) {
+		r.Get("/public-zip", func(r *web.Request) *web.Response {
+			return Create(r.Context(), "public").
+				AddRaw([]byte("ok"), "ok.txt").
+				Response().
+				WithHeader("Cache-Control", "public, max-age=300")
+		})
+	}, nil)
+	app.Get("/api/public-zip").AssertOK().
+		AssertHeader("Cache-Control", "public, max-age=300").
+		AssertHeader("Content-Type", "application/x-zip").
+		AssertHeader("Content-Disposition", "attachment; filename*=UTF-8''public.zip")
+}
+
+func BenchmarkBuilderQueueScaling(b *testing.B) {
+	for b.Loop() {
+		builder := NewBuilder(DefaultConfig(), "bench")
+		for i := range 1000 {
+			builder.AddRaw([]byte("x"), "f/"+strconv.Itoa(i)+".txt")
+			builder.AddDirectory("d/" + strconv.Itoa(i))
+		}
+		if builder.Err() != nil {
+			b.Fatal(builder.Err())
+		}
+	}
+}

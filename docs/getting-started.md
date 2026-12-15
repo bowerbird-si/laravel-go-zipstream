@@ -1,6 +1,6 @@
 # Getting started
 
-Install `laravel-go-zipstream`, register the package on your Laravel for Go application, and stream a ZIP download with predicted `Content-Length` in minutes.
+Install `laravel-go-zipstream`, register the package on your Laravel for Go application, and stream a ZIP download with predicted `Content-Length`.
 
 ## Prerequisites
 

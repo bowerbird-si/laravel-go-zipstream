@@ -181,9 +181,7 @@ func (b *Builder) stream(p *streamPlan, w io.Writer, dst abortableOutput, flush 
 	}
 	tee := zipstream.NewTeeOutput(w, cache)
 	defer func() {
-		if err != nil {
-			_ = tee.Abort()
-		}
+		_ = tee.Abort()
 	}()
 	size, err = p.archive(tee, zipstream.ModeNormal, flush)
 	if p.predicted && (err == nil && size != p.size || errors.Is(err, zipstream.ErrFileSizeIncorrect)) {

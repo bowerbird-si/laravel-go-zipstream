@@ -81,6 +81,8 @@ func TestFilenameRules(t *testing.T) {
 	for _, bad := range []string{
 		"a.", "a ", "dir./file.txt", "dir /file.txt",
 		"CON", "prn.txt", "Aux.tar.gz", "sub/nul", "COM1", "com9.log", "LPT1.bin", "lpt9",
+		"CONIN$", "conout$.txt", "COM\u00b9", "com\u00b2.txt", "COM\u00b3.log",
+		"LPT\u00b9", "lpt\u00b2.bin", "LPT\u00b3", "CON .txt", "nul  .zip", "dir/aux .log",
 	} {
 		if _, err := FilterFilename(bad); !errors.Is(err, ErrInvalidFileName) {
 			t.Errorf("FilterFilename(%q) = %v, want ErrInvalidFileName", bad, err)

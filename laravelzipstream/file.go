@@ -288,7 +288,8 @@ func (f *DiskFile) Open(ctx context.Context) (io.ReadCloser, error) {
 // ReaderFile adapts a reader or callback to PHP's FileContract.
 type ReaderFile struct {
 	fileOptions
-	open func(context.Context) (io.ReadCloser, error)
+	open     func(context.Context) (io.ReadCloser, error)
+	seekable bool
 }
 
 // NewReaderFile adapts a Go reader as a one-use PHP FileContract source. The
@@ -297,8 +298,9 @@ func NewReaderFile(r io.Reader, zipPath string, opts ...SourceOption) (*ReaderFi
 	if isNil(r) {
 		return nil, zipstream.ErrFileNotReadable
 	}
+	_, seekable := r.(io.ReadSeeker)
 	var mu sync.Mutex
-	return NewCallbackFile(func(context.Context) (io.ReadCloser, error) {
+	f, err := NewCallbackFile(func(context.Context) (io.ReadCloser, error) {
 		mu.Lock()
 		defer mu.Unlock()
 		if r == nil {
@@ -311,6 +313,11 @@ func NewReaderFile(r io.Reader, zipPath string, opts ...SourceOption) (*ReaderFi
 		}
 		return io.NopCloser(reader), nil
 	}, zipPath, opts...)
+	if err != nil {
+		return nil, err
+	}
+	f.seekable = seekable
+	return f, nil
 }
 
 type seekReadCloser struct{ io.ReadSeeker }
@@ -405,10 +412,98 @@ func (f *HTTPFile) Open(ctx context.Context) (io.ReadCloser, error) {
 		return nil, err
 	}
 	f.mu.Lock()
-	mismatch := !f.sizeSet && f.known && known && length != f.length
+	probed := !f.sizeSet && f.probed && f.known
+	expected := f.length
 	f.mu.Unlock()
-	if mismatch {
-		return nil, errors.Join(zipstream.ErrFileSizeIncorrect, r.Close())
+	if probed {
+		if known && length != expected {
+			return nil, errors.Join(zipstream.ErrFileSizeIncorrect, r.Close())
+		}
+		return &exactLengthReader{body: r, expected: expected}, nil
 	}
 	return r, nil
+}
+
+type exactLengthReader struct {
+	body     io.ReadCloser
+	expected int64
+	read     int64
+	eof      bool
+	closed   bool
+}
+
+func (e *exactLengthReader) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if e.read >= e.expected {
+		if err := e.checkNoExtra(); err != nil {
+			return 0, err
+		}
+		return 0, io.EOF
+	}
+	rem := e.expected - e.read
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	n, err := e.body.Read(p)
+	e.read += int64(n)
+	if errors.Is(err, io.EOF) {
+		e.eof = true
+		return n, err
+	}
+	if err != nil {
+		return n, err
+	}
+	if e.read == e.expected {
+		if extraErr := e.checkNoExtra(); extraErr != nil {
+			return n, extraErr
+		}
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (e *exactLengthReader) checkNoExtra() error {
+	if e.eof {
+		return nil
+	}
+	var probe [1]byte
+	n, err := e.body.Read(probe[:])
+	if n > 0 {
+		return zipstream.ErrFileSizeIncorrect
+	}
+	if errors.Is(err, io.EOF) {
+		e.eof = true
+		return nil
+	}
+	return err
+}
+
+func (e *exactLengthReader) Close() error {
+	if e.closed {
+		return nil
+	}
+	e.closed = true
+	var extraErr error
+	if e.read == e.expected && !e.eof {
+		extraErr = e.checkNoExtra()
+	}
+	return errors.Join(extraErr, e.body.Close())
+}
+
+func sourceIsSeekable(src Source) bool {
+	switch s := src.(type) {
+	case *RawFile, *LocalFile:
+		return true
+	case *ReaderFile:
+		return s.seekable
+	case *DiskFile, *HTTPFile:
+		return false
+	default:
+		if probe, ok := src.(interface{ Seekable() bool }); ok {
+			return probe.Seekable()
+		}
+		return false
+	}
 }

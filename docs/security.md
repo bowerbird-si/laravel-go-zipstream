@@ -14,8 +14,8 @@ Both `zipstream.FilterFilename` and `zipstream.NormalizeZipPath` validate entry 
 
 - Empty names, NUL bytes (`\x00`), and ASCII control characters (`< 0x20` or `0x7f`) are rejected.
 - Any `.` or `..` path segment across `/` or `\` separators is rejected.
-- Windows drive prefixes (`C:`), trailing dots or spaces on any segment, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`9`, `LPT1`-`9`) are rejected.
-- Entry names and comments longer than 65,535 bytes are rejected, and archive comments containing the EOCD signature (`PK\x05\x06`) are rejected.
+- Windows drive prefixes (`C:`), trailing dots or spaces on any segment, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM1`-`9`, `LPT1`-`9`, superscript `COM¹`-`³`/`LPT¹`-`³`, and space-padded stems) are rejected.
+- Entry names and comments longer than 65,535 bytes are rejected, and serialized EOCD records are checked after byte 4 to reject ambiguous `PK\x05\x06` signatures across length and comment fields.
 - Leading `/` characters are stripped, and remaining Windows-illegal characters (`\ : * ? " < > |`) are replaced with `_`.
 
 When `ASCIIFilenames` is enabled, paths are re-validated after transliteration so Unicode characters that map to dots or empty segments cannot introduce traversal paths.
@@ -29,7 +29,7 @@ When an application opts in through `RemotePolicy`:
 - Only `https://` is permitted unless `AllowInsecureHTTP` is also explicitly enabled.
 - URL userinfo (`user:pass@host`) and non-HTTP schemes are rejected.
 - If `AllowedHosts` is configured, requests and every redirect hop must match an exact host or dotted suffix (for example `.cdn.example.com`).
-- A custom `DialContext` resolves DNS, checks every returned IP address (unmapping IPv4-in-IPv6), rejects loopback, private RFC 1918/4193, link-local, CGNAT (`100.64.0.0/10`), Azure virtual IP (`168.63.129.16`), multicast, unspecified, documentation, reserved, and cloud metadata addresses (`169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`), and dials the validated IP literal directly so DNS rebinding cannot bypass the check.
+- A custom `DialContext` resolves DNS, checks every returned IP address (unmapping IPv4-in-IPv6), rejects loopback, private RFC 1918/4193, link-local, CGNAT (`100.64.0.0/10`), Azure virtual IP (`168.63.129.16`), multicast, unspecified, documentation, and IANA IPv6 special-purpose non-public ranges (`2001::/23`, `5f00::/16`, `2620:4f:8000::/48`, `100:0:0:1::/64`), and cloud metadata addresses (`169.254.169.254`, `fd00:ec2::254`, `100.100.100.200`), and dials the validated IP literal directly so DNS rebinding cannot bypass the check.
 - `CheckRedirect` limits hops (`MaxRedirects`, default `5`), re-validates every redirect URL against the same policy, strips `Authorization` and `Cookie` headers on cross-host or scheme changes, and drops `Referer`.
 - `Proxy` is disabled on the remote transport so environment proxy variables cannot bypass the checked dialer.
 - `laravelzipstream.Config.Validate` rejects `RemotePolicy.AllowPrivateIPs = true`.

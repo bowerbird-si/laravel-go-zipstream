@@ -10,7 +10,10 @@ import (
 )
 
 func FuzzFilterFilename(f *testing.F) {
-	for _, seed := range []string{"archive.txt", "/docs/report.pdf", "../file", `x\..\file`, "C:/file", "/a:x", "/", "", "a\x00b", "a\x7fb", "a\xffb", "café"} {
+	for _, seed := range []string{
+		"archive.txt", "/docs/report.pdf", "../file", `x\..\file`, "C:/file", "/a:x", "/", "",
+		"a\x00b", "a\x7fb", "a\xffb", "café", "CONIN$", "CONOUT$", "COM\u00b9.txt", "LPT\u00b2.log", "CON .txt", "a.", "a ",
+	} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, name string) {
@@ -56,8 +59,8 @@ func assertSafeName(t *testing.T, got string) {
 		}
 	}
 	for part := range strings.SplitSeq(got, "/") {
-		if part == "." || part == ".." {
-			t.Fatalf("traversal segment in entry name %q", got)
+		if part == "." || part == ".." || hasUnsafeSegmentName(part) {
+			t.Fatalf("unsafe segment %q in entry name %q", part, got)
 		}
 	}
 }
@@ -90,7 +93,8 @@ func FuzzValidateRemoteURL(f *testing.F) {
 	for _, seed := range []string{
 		"https://example.com/data", "http://example.com", "//example.com/path", "file:///tmp/data", "",
 		"https://localhost", "https://[::1]:443", "https://[::ffff:127.0.0.1]", "https://[fe80::1%25eth0]",
-		"https://169.254.169.254", "https://example.com:65536", "https://u:p@example.com/?token=x", "https://example.com./",
+		"https://169.254.169.254", "https://168.63.129.16", "https://[2001:2::1]/", "https://[5f00::1]/",
+		"https://example.com:65536", "https://u:p@example.com/?token=x", "https://example.com./",
 	} {
 		f.Add(seed, true, false)
 	}

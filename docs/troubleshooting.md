@@ -28,9 +28,15 @@ Diagnose common setup, header, path, size-prediction, and remote-fetching errors
 
 ## `zipstream.ErrFileSizeIncorrect`
 
-**Cause:** A source ended before its declared `ExactSize`, or its byte length changed between size prediction and streaming replay (for example, a file modified on disk or a remote server returning a different body length than `HEAD` reported).
+**Cause:** A source ended before its declared `ExactSize`, an auto-probed remote HTTP response sent more bytes than its `HEAD` `Content-Length` reported, or a source changed length between two-pass header calculation and output. Note that a local regular file that grows after size prediction is archived up to its predicted length rather than failing.
 
-**Fix:** Stream immutable files or snapshots when using `PredictSize: true`, or disable size prediction for files that may change while streaming.
+**Fix:** Stream immutable files or snapshots when using `PredictSize: true`, or disable size prediction for files that may shrink or change while streaming.
+
+## `zipstream.ErrStreamNotSeekable`
+
+**Cause:** `EnableZeroHeader` was set to `false` (or `ModeSimulateLax` needed to measure an entry without a known size) with a non-seekable source such as an `HTTPFile`, `DiskFile`, or non-seekable reader/callback.
+
+**Fix:** Keep `EnableZeroHeader: true` for non-seekable sources, or pass an `io.ReadSeeker` / `LocalFile` / `RawFile`.
 
 ## `zipstream.ErrSimulationFileUnknown`
 

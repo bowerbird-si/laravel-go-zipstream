@@ -25,7 +25,7 @@ laravelzipstream.New(func(cfg *laravelzipstream.Config) {
 | `ZIPSTREAM_CONFLICT_STRATEGY` | `ConflictStrategy` | `skip` | `skip`, `replace`, or `rename` (`_1`, `_2`, …) |
 | `ZIPSTREAM_CASE_INSENSITIVE_CONFLICTS` | `CaseInsensitiveConflicts` | `true` | Treats `Report.txt` and `report.TXT` as conflicting |
 | `ZIPSTREAM_ENABLE_ZIP64` | `EnableZip64` | `true` | Emits ZIP64 extra fields and 64-bit descriptors when needed |
-| `ZIPSTREAM_ENABLE_ZERO_HEADER` | `EnableZeroHeader` | `true` | Streams entries in one pass using data descriptors |
+| `ZIPSTREAM_ENABLE_ZERO_HEADER` | `EnableZeroHeader` | `true` | Streams entries in one pass using data descriptors; `false` requires seekable sources (`RawFile`, `LocalFile`, or `io.ReadSeeker`) |
 | `ZIPSTREAM_ALLOWED_ROOTS` | `AllowedRoots` | empty | Comma-separated directories confining direct local reads and writes |
 | `ZIPSTREAM_ALLOW_REMOTE_FILES` | `RemotePolicy.AllowRemoteURLs` | `false` | Remote HTTP fetching is off by default |
 | `ZIPSTREAM_ALLOW_INSECURE_HTTP` | `RemotePolicy.AllowInsecureHTTP` | `false` | Permits plain `http://` only when remote files are also enabled |

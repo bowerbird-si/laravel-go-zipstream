@@ -2,7 +2,7 @@
 
 Go port of [`stechstudio/laravel-zipstream`](https://github.com/stechstudio/laravel-zipstream) and [`maennchen/zipstream-php`](https://github.com/maennchen/ZipStream-PHP): streaming ZIP and ZIP64 downloads with `Content-Length` prediction for Laravel for Go.
 
-It streams ZIP archives directly to HTTP responses, files, or `go.laravel.com/storage` disks in constant memory using a standard-library-only core engine (`zipstream`) and a Laravel for Go adapter (`laravelzipstream`).
+It streams ZIP archives directly to HTTP responses, files, or `go.laravel.com/storage` disks with bounded memory using a standard-library-only core engine (`zipstream`) and a Laravel for Go adapter (`laravelzipstream`).
 
 | If you want to… | Read |
 | --- | --- |

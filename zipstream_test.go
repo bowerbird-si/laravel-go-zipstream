@@ -188,6 +188,30 @@ func TestEndRecordsBoundaries(t *testing.T) {
 	if _, err := New(io.Discard, WithComment("bad PK\x05\x06")); !errors.Is(err, ErrInvalidConfig) {
 		t.Fatalf("New with EOCD signature in comment: %v", err)
 	}
+	// Boundary: 2-byte little-endian length 0x4b50 (19280) == "PK" followed by "\x05\x06".
+	boundaryPK := "\x05\x06" + strings.Repeat("a", 0x4b50-2)
+	if _, err := New(io.Discard, WithComment(boundaryPK)); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("New with length+comment PK\\x05\\x06 boundary: %v", err)
+	}
+	if _, err := endRecords(1, 0, 10, boundaryPK, true); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("endRecords with length+comment PK\\x05\\x06 boundary: %v", err)
+	}
+	// Boundary: length 0x0050 (80) has high byte 0x00 and low byte 0x50 ("P"); length 0x5000 (20480) ends in 0x50 ("P") followed by "K\x05\x06".
+	boundaryP := "K\x05\x06" + strings.Repeat("b", 0x5000-3)
+	if _, err := New(io.Discard, WithComment(boundaryP)); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("New with length-high-byte+comment P+K\\x05\\x06 boundary: %v", err)
+	}
+	var validOut bytes.Buffer
+	vs := newTestStream(t, &validOut, WithComment("ordinary archive comment"))
+	if err := vs.AddFile("ok.txt", []byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vs.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	if zr := validateArchive(t, validOut.Bytes()); zr.Comment != "ordinary archive comment" {
+		t.Fatalf("archive comment mismatch: %q", zr.Comment)
+	}
 	if _, err := endRecords(1, math.MaxUint64, 1, "", true); !errors.Is(err, ErrOverflow) {
 		t.Fatalf("end records arithmetic: %v", err)
 	}

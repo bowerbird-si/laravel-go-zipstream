@@ -93,6 +93,44 @@ func (q *ConflictQueue[T]) Add(zipPath string, value T) (string, bool, error) {
 	return name, true, nil
 }
 
+// Len returns the number of queued entries in constant time.
+func (q *ConflictQueue[T]) Len() int { return len(q.entries) }
+
+// Get returns the existing queued entry for zipPath in constant time.
+func (q *ConflictQueue[T]) Get(zipPath string) (QueueEntry[T], bool) {
+	if i, exists := q.index[q.key(zipPath)]; exists {
+		return q.entries[i], true
+	}
+	return QueueEntry[T]{}, false
+}
+
+// PlanAdd resolves how Add would handle zipPath without mutating the queue.
+// When accepted is true and replaced is non-nil, Add would overwrite that entry.
+func (q *ConflictQueue[T]) PlanAdd(zipPath string) (resolved string, accepted bool, replaced *QueueEntry[T], err error) {
+	name, err := FilterFilename(zipPath)
+	if err != nil {
+		return "", false, nil, err
+	}
+	key := q.key(name)
+	if i, exists := q.index[key]; exists {
+		switch q.Strategy {
+		case ConflictReplace:
+			existing := q.entries[i]
+			return name, true, &existing, nil
+		case ConflictRename:
+			candidate, _ := q.uniqueZipPath(name)
+			name, err = FilterFilename(candidate)
+			if err != nil {
+				return "", false, nil, err
+			}
+			return name, true, nil, nil
+		default:
+			return q.entries[i].ZipPath, false, nil, nil
+		}
+	}
+	return name, true, nil, nil
+}
+
 // Entries returns a snapshot of the queue in archive order.
 func (q *ConflictQueue[T]) Entries() []QueueEntry[T] {
 	return append([]QueueEntry[T](nil), q.entries...)
