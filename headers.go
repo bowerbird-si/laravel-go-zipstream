@@ -17,11 +17,10 @@ func HTTPHeaders(outputName, contentDisposition, contentType string) (http.Heade
 		name := headerNameSanitizer.Replace(outputName)
 		contentDisposition += "; filename*=UTF-8''" + rawURLEncode(strings.Trim(name, " \t\r\n\x00\v"))
 	}
-	h := make(http.Header, 5)
+	h := make(http.Header, 4)
 	h.Set("Content-Type", contentType)
 	h.Set("Content-Disposition", contentDisposition)
-	h.Set("Pragma", "public")
-	h.Set("Cache-Control", "public, must-revalidate")
+	h.Set("Cache-Control", "private, no-store")
 	h.Set("Content-Transfer-Encoding", "binary")
 	return h, nil
 }

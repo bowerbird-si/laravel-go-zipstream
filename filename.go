@@ -40,12 +40,39 @@ func safeZipPath(name string) bool {
 		if end < 0 {
 			end = len(name) - i
 		}
-		if part := name[i : i+end]; part == "." || part == ".." {
+		part := name[i : i+end]
+		if part == "." || part == ".." || hasUnsafeSegmentName(part) {
 			return false
 		}
 		i += end + 1
 	}
 	return true
+}
+
+func hasUnsafeSegmentName(part string) bool {
+	if part == "" {
+		return false
+	}
+	last := part[len(part)-1]
+	if last == '.' || last == ' ' {
+		return true
+	}
+	stem, _, _ := strings.Cut(part, ".")
+	return isWindowsDeviceName(stem)
+}
+
+func isWindowsDeviceName(stem string) bool {
+	if len(stem) < 3 || len(stem) > 4 {
+		return false
+	}
+	switch strings.ToUpper(stem) {
+	case "CON", "PRN", "AUX", "NUL",
+		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
+		return true
+	default:
+		return false
+	}
 }
 
 // NormalizeZipPath applies STS\ZipStream\Models\File::getZipPath with safe ZIP filename rules.

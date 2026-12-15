@@ -5,6 +5,7 @@ package zipstream
 import (
 	"encoding/binary"
 	"math"
+	"strings"
 )
 
 const (
@@ -12,6 +13,7 @@ const (
 	max32             = math.MaxUint32
 	centralHeaderSize = 46
 	localHeaderSize   = 30
+	eocdSignature     = "PK\x05\x06"
 )
 
 type zipRecord []byte
@@ -52,15 +54,25 @@ type entryHeader struct {
 	offset  uint64
 }
 
-func (h entryHeader) zip64Extra(stats fileStats, forced bool) zipRecord {
+func (h entryHeader) zip64LocalExtra(stats fileStats, forced bool) zipRecord {
+	if !forced && stats.uncompressed < max32 && stats.compressed < max32 {
+		return nil
+	}
+	// APPNOTE 4.5.3: Local File Header ZIP64 extra field MUST include both original
+	// and compressed sizes and MUST NOT include the relative header offset.
+	extra := make(zipRecord, 0, 20).u16(0x0001, 16)
+	return extra.u64(stats.uncompressed, stats.compressed)
+}
+
+func (h entryHeader) zip64CentralExtra(stats fileStats) zipRecord {
 	var payload zipRecord
-	if forced || stats.uncompressed > max32 {
+	if stats.uncompressed >= max32 {
 		payload = payload.u64(stats.uncompressed)
 	}
-	if forced || stats.compressed > max32 {
+	if stats.compressed >= max32 {
 		payload = payload.u64(stats.compressed)
 	}
-	if h.offset > max32 {
+	if h.offset >= max32 {
 		payload = payload.u64(h.offset)
 	}
 	if len(payload) == 0 {
@@ -72,11 +84,13 @@ func (h entryHeader) zip64Extra(stats fileStats, forced bool) zipRecord {
 
 func (h *entryHeader) local(stats fileStats, enableZip64 bool) (zipRecord, error) {
 	force := enableZip64 && h.flags&BitZeroHeader != 0
-	extra := h.zip64Extra(stats, force)
-	if len(extra) != 0 {
-		if !enableZip64 {
-			return nil, failure("local file header", ErrOverflow, "", nil)
-		}
+	needsSizeZip64 := force || stats.uncompressed >= max32 || stats.compressed >= max32
+	needsOffsetZip64 := h.offset >= max32
+	if (needsSizeZip64 || needsOffsetZip64) && !enableZip64 {
+		return nil, failure("local file header", ErrOverflow, "", nil)
+	}
+	extra := h.zip64LocalExtra(stats, force)
+	if needsSizeZip64 || needsOffsetZip64 {
 		h.version = VersionZip64
 	}
 	if h.flags&BitEFS != 0 {
@@ -84,7 +98,7 @@ func (h *entryHeader) local(stats fileStats, enableZip64 bool) (zipRecord, error
 	}
 	compressed := uint32(min(stats.compressed, max32))
 	uncompressed := uint32(min(stats.uncompressed, max32))
-	if force {
+	if needsSizeZip64 {
 		compressed, uncompressed = max32, max32
 	}
 	if len(h.name) > max16 || len(extra) > max16 {
@@ -111,7 +125,7 @@ func (h entryHeader) descriptor(stats fileStats) zipRecord {
 }
 
 func (h entryHeader) central(stats fileStats) (zipRecord, error) {
-	extra := h.zip64Extra(stats, false)
+	extra := h.zip64CentralExtra(stats)
 	if len(extra) != 0 && h.version != VersionZip64 {
 		return nil, failure("central directory entry", ErrOverflow, "", nil)
 	}
@@ -134,7 +148,10 @@ func endRecords(count, directoryStart, directorySize uint64, comment string, ena
 	if len(comment) > max16 {
 		return nil, failure("end of central directory", ErrOverflow, "comment exceeds 65535 bytes", nil)
 	}
-	if count >= max16 || directoryStart > max32 || directorySize > max32 {
+	if strings.Contains(comment, eocdSignature) {
+		return nil, failure("end of central directory", ErrInvalidConfig, "archive comment contains EOCD signature", nil)
+	}
+	if count >= max16 || directoryStart >= max32 || directorySize >= max32 {
 		if !enableZip64 || directorySize > math.MaxUint64-directoryStart {
 			return nil, failure("end of central directory", ErrOverflow, "", nil)
 		}

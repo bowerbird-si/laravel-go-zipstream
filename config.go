@@ -182,6 +182,8 @@ func (c Config) Validate() error {
 		return failure(op, ErrInvalidConfig, "unsupported operation mode", nil)
 	case len(c.Comment) > max16:
 		return failure(op, ErrInvalidConfig, "archive comment exceeds 65535 bytes", nil)
+	case strings.Contains(c.Comment, eocdSignature):
+		return failure(op, ErrInvalidConfig, "archive comment contains EOCD signature", nil)
 	case !validMethod(c.DefaultCompressionMethod):
 		return failure(op, ErrInvalidConfig, "unsupported compression method", nil)
 	case !validLevel(c.DefaultDeflateLevel):

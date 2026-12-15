@@ -45,6 +45,8 @@ type Config struct {
 	MaxCentralDirectoryBytes uint64
 	// MaxArchiveBytes bounds the archive output when nonzero.
 	MaxArchiveBytes uint64
+	// MaxRawBytes bounds aggregate in-memory bytes retained by AddRaw.
+	MaxRawBytes uint64
 	// Clock supplies timestamps when a source has no modification time.
 	Clock func() time.Time
 	// Resolvers registers custom sources as with PHP Factory::extend.
@@ -59,7 +61,7 @@ func DefaultConfig() Config {
 		ASCIIFilenames: true, ConflictStrategy: zipstream.ConflictSkip, CaseInsensitiveConflicts: true,
 		EnableZip64: true, EnableZeroHeader: true, RemotePolicy: zipstream.DefaultRemotePolicy(),
 		ChunkSize: core.ChunkSize, MaxEntries: core.MaxEntries,
-		MaxCentralDirectoryBytes: core.MaxCentralDirectoryBytes,
+		MaxCentralDirectoryBytes: core.MaxCentralDirectoryBytes, MaxRawBytes: 64 << 20,
 	}
 }
 
@@ -98,6 +100,9 @@ func configuredFactory(c Config) (*Factory, error) {
 	}
 	if c.DeflateLevel < 0 {
 		return nil, fmt.Errorf("%w: deflate level must be between 0 and 9", zipstream.ErrInvalidConfig)
+	}
+	if c.MaxRawBytes == 0 {
+		return nil, fmt.Errorf("%w: max raw bytes must be positive", zipstream.ErrInvalidConfig)
 	}
 	if c.RemotePolicy.AllowPrivateIPs {
 		return nil, fmt.Errorf("%w: remote sources require public IP addresses", zipstream.ErrInvalidConfig)
@@ -160,6 +165,13 @@ func (c *Config) readFrom(env *config.Env) {
 	c.RemotePolicy.MaxFileSize = env.Value("ZIPSTREAM_REMOTE_MAX_FILE_SIZE", c.RemotePolicy.MaxFileSize, func(raw string) (int64, error) {
 		n, err := strconv.ParseInt(raw, 10, 64)
 		if err != nil || n <= 0 {
+			return 0, fmt.Errorf("must be a positive byte count")
+		}
+		return n, nil
+	})
+	c.MaxRawBytes = env.Value("ZIPSTREAM_MAX_RAW_BYTES", c.MaxRawBytes, func(raw string) (uint64, error) {
+		n, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil || n == 0 {
 			return 0, fmt.Errorf("must be a positive byte count")
 		}
 		return n, nil

@@ -1,29 +1,88 @@
 # Migrating from PHP
 
-This page lists each stechstudio/laravel-zipstream call and its Go equivalent, for code moving from PHP.
+Map `stechstudio/laravel-zipstream` 5.15.0 and `maennchen/zipstream-php` 3.2.2 code, configuration keys, events, and exceptions to `laravel-go-zipstream`.
 
-| PHP | Go |
+## Quick comparison
+
+Before (PHP):
+
+```php
+use STS\ZipStream\Facades\Zip;
+
+return Zip::create('package.zip')
+    ->addFromDisk('exports', '2026/summary.pdf', 'summary.pdf')
+    ->addRaw('hello', 'hello.txt')
+    ->cacheToDisk('exports', 'cache/package.zip')
+    ->then(fn ($builder, $zip, $size) => logger()->info("Sent {$size} bytes"));
+```
+
+After (Go):
+
+```go
+return laravelzipstream.Create(r.Context(), "package.zip").
+	AddFromDisk("exports", "2026/summary.pdf", "summary.pdf").
+	AddRaw([]byte("hello"), "hello.txt").
+	CacheToDisk("exports", "cache/package.zip").
+	Then(func(_ context.Context, size uint64) {
+		slog.Info("sent zip", "bytes", size)
+	}).
+	Response()
+```
+
+## API and configuration mapping
+
+| PHP (`stechstudio/laravel-zipstream` / `maennchen/zipstream-php`) | Go (`laravelzipstream` / `zipstream`) |
 | --- | --- |
-| `Zip::create($name)` | `laravelzipstream.Create(ctx, name)` |
-| `$zip->addRaw($data, $zipPath)` | `builder.AddRaw(data, zipPath)` |
-| `$zip->add($path)` | `builder.Add(path)` |
-| `$zip->addFromDisk($disk, $path)` | `builder.AddFromDisk(diskName, path)` |
-| `$zip->response()` | `builder.Response()` |
-| `$zip->cache($path)->saveTo($dir)` | `builder.Cache(path).SaveTo(ctx, dir)` |
-| `$zip->saveToDisk($disk, $dir)` | `builder.SaveToDisk(ctx, diskName, dir)` |
-| `Zip::extend($fileClass)` | `laravelzipstream.Extend(ctx, resolver)` |
+| `Zip::create($name)` | `laravelzipstream.Create(r.Context(), name)` |
+| `Builder::add($source, $zipPath)` | `Builder.Add(source, zipPath)` (or typed `AddLocalFile`, `AddURL`) |
+| `Builder::addRaw($content, $zipPath)` | `Builder.AddRaw(data, zipPath, opts...)` |
+| `Builder::addFromDisk($disk, $path, $zipPath)` | `Builder.AddFromDisk(diskName, path, zipPath)` or `AddFromDiskInstance(disk, path, zipPath)` |
+| `Builder::addDirectory($name)` | `Builder.AddDirectory(name)` |
+| `Builder::has($zipPath)` | `Builder.Has(zipPath)` |
+| `Builder::setName($name)` / `getOutputName()` | `Builder.SetName(name)` / `OutputName()` |
+| `Builder::setComment($c)` / `getComment()` | `Builder.SetComment(c)` / `Comment()` |
+| `Builder::setMeta($m)` / `getMeta()` | `Builder.SetMeta(m)` / `Meta()` |
+| `Builder::getFingerprint()` | `Builder.Fingerprint(ctx)` |
+| `Builder::getFinalSize()` | `Builder.FinalSize()` |
+| `Builder::canPredictZipSize()` | `Builder.CanPredictSize(ctx)` / `PredictSize(ctx)` |
+| `Builder::response()` / `toResponse($req)` | `Builder.Response()` |
+| `Builder::saveTo($dir)` / `saveToDisk($disk, $dir)` | `Builder.SaveTo(ctx, dir)` / `SaveToDisk(ctx, disk, dir)` |
+| `Builder::cache($path)` / `cacheToDisk($disk, $path)` | `Builder.Cache(path)` / `CacheToDisk(disk, path)` |
+| `Builder::then($fn)` | `Builder.Then(fn)` |
+| `Zip::extend($class)` | `laravelzipstream.Extend(ctx, resolver)` or `Config.Resolvers` |
+| `ZipStreaming`, `ZipStreamed`, `ZipSizePredictionFailed` | `laravelzipstream.ZipStreaming`, `ZipStreamed`, `ZipSizePredictionFailed` |
+| `new ZipStream(...)` | `zipstream.New(w, opts...)` |
+| `OperationMode::NORMAL` / `SIMULATE_STRICT` / `SIMULATE_LAX` | `zipstream.ModeNormal` / `ModeSimulateStrict` / `ModeSimulateLax` |
+| `CompressionMethod::STORE` / `DEFLATE` | `zipstream.Store` / `zipstream.Deflate` |
+| `FilenameMissingException` | `laravelzipstream.ErrFilenameMissing` |
+| `DosTimeOverflowException` | `zipstream.ErrDOSTimeOverflow` |
+| `FileSizeIncorrectException` | `zipstream.ErrFileSizeIncorrect` |
+| `SimulationFileUnknownException` | `zipstream.ErrSimulationFileUnknown` |
+| `OverflowException` | `zipstream.ErrOverflow` |
+| `StreamNotSeekableException` | `zipstream.ErrStreamNotSeekable` |
 
-## Differences from PHP
+## Deliberate differences from PHP
 
-- Entry-name checks reject traversal segments, drive prefixes, and control bytes with
-  `zipstream.ErrInvalidFileName`. Leading slashes are removed. ASCII conversion covers common
-  transliterations.
-- Remote sources require `ZIPSTREAM_ALLOW_REMOTE_FILES=true`. Set `ZIPSTREAM_ALLOWED_REMOTE_HOSTS` to
-  limit the hosts the adapter can fetch. HTTPS is required unless you enable
-  `ZIPSTREAM_ALLOW_INSECURE_HTTP`. Each connection and redirect is checked against the remote policy.
-- Add S3 objects through a configured disk with `AddFromDisk`. A standalone `s3://` source returns
-  `laravelzipstream.ErrUnsupportedSource`.
-- Downloads stream inside the Laravel process. Use `Then` or the streaming events for local lifecycle
-  hooks. The Go adapter has no PHP handoff service, callback route, or Artisan commands.
-- Deflate uses Go's encoder. Expect matching extracted data and CRC32, with compressed bytes and sizes
-  that can differ from PHP.
+### Entry-name traversal checks (`core.entry_name_sanitization`)
+
+`zipstream.FilterFilename` and `zipstream.NormalizeZipPath` strip leading `/` and replace Windows-illegal characters (`\ : * ? " < > |`) with `_`, and reject empty names, `.` or `..` segments across `/` and `\`, Windows drive prefixes (`C:`), trailing dots or spaces, Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`9`, `LPT1`-`9`), NUL bytes, and ASCII control characters with `zipstream.ErrInvalidFileName`. Normalize or validate user-supplied paths before passing them to the builder.
+
+### Private HTTP cache headers (`core.http_headers`)
+
+`zipstream.HTTPHeaders` and `Builder.Response()` default to `Cache-Control: private, no-store` and omit `Pragma: public` so shared caches do not store authenticated downloads. Override `Cache-Control` via `Response.WithHeader` when serving intentionally public archives.
+
+### Remote HTTP sources (`builder.add_remote_http`)
+
+Remote HTTP/HTTPS sources are disabled by default (`ZIPSTREAM_ALLOW_REMOTE_FILES=false`). Calling `AddURL` or `Add("https://...", ...)` without opting in fails with `zipstream.ErrRemoteDisabled`. To fetch remote URLs, enable `RemotePolicy.AllowRemoteURLs` (and set `AllowedHosts`) as shown in [Security](security.md#remote-http-sources).
+
+### S3 objects (`source.standalone_s3_uri`)
+
+Standalone `s3://bucket/key` URIs are rejected by the default factory with `laravelzipstream.ErrUnsupportedSource`. Configure an S3 disk in `go.laravel.com/config.Filesystems` and use `AddFromDisk`, `SaveToDisk`, and `CacheToDisk` instead.
+
+### In-process streaming without sidecar handoff (`handoff.external_server_and_commands`)
+
+Go streams downloads directly in-process in goroutines with bounded memory, so PHP's external sidecar `handoff()` server, signed callback route, `ZipHandedOff`/`ZipHandoffComplete` events, and `zipstream:install`/`serve`/`reload`/`status`/`handoff-check` commands are omitted. Return `Builder.Response()` directly from your route handler.
+
+### Deflate byte streams
+
+Uncompressed (`Store`) archives match `maennchen/zipstream-php` 3.2.2 headers, data descriptors, and exact byte lengths. Compressed (`Deflate`) entries use Go's standard library `compress/flate` encoder, so compressed payloads can differ in byte length from PHP's zlib while extracting to identical bytes and CRC-32 values.

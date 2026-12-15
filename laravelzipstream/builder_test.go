@@ -89,10 +89,10 @@ func TestBuilderHTTPResponse(t *testing.T) {
 	response := app.Get("/api/archive").AssertOK().
 		AssertHeader("Content-Disposition", "attachment; filename*=UTF-8''daily%20report.zip").
 		AssertHeader("Content-Type", "application/x-zip").
-		AssertHeader("Pragma", "public").
-		AssertHeader("Cache-Control", "public, must-revalidate").
+		AssertHeader("Cache-Control", "private, no-store").
 		AssertHeader("Content-Transfer-Encoding", "binary").
-		AssertHeader("X-Accel-Buffering", "no")
+		AssertHeader("X-Accel-Buffering", "no").
+		AssertHeaderMissing("Pragma")
 	response.AssertHeader("Content-Length", strconv.Itoa(len(response.Body)))
 	readZIP(t, []byte(response.Body), "report.txt", "report body")
 	if len(started) != 1 || len(finished) != 1 {
@@ -431,4 +431,29 @@ func TestBuilderStreamsInProcess(t *testing.T) {
 		t.Fatalf("source callback ran %d times", calls)
 	}
 	readZIP(t, []byte(res.Body), "payload.txt", "in-process")
+}
+
+func TestBuilderMemoryBudgetsAndReservedOutputNames(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MaxRawBytes = 10
+	b := NewBuilder(cfg, "bounded").AddRaw([]byte("123456"), "a.txt").AddRaw([]byte("78901"), "b.txt")
+	if !errors.Is(b.Err(), zipstream.ErrLimitExceeded) {
+		t.Fatalf("expected MaxRawBytes limit exceeded, got %v", b.Err())
+	}
+
+	metaCfg := DefaultConfig()
+	metaCfg.MaxCentralDirectoryBytes = 1024
+	b = NewBuilder(metaCfg, "meta")
+	for i := range 30 {
+		b.AddRaw([]byte("x"), "file-"+strconv.Itoa(i)+".txt", WithSourceComment(strings.Repeat("c", 50)))
+	}
+	if !errors.Is(b.Err(), zipstream.ErrLimitExceeded) {
+		t.Fatalf("expected metadata budget limit exceeded, got %v", b.Err())
+	}
+
+	for _, name := range []string{"CON", "nul.zip", "COM1", "trailing."} {
+		if _, err := NewBuilder(DefaultConfig(), name).AddRaw([]byte("x"), "ok.txt").SaveTo(context.Background(), t.TempDir()); !errors.Is(err, zipstream.ErrInvalidFileName) {
+			t.Errorf("SaveTo(%q) = %v, want ErrInvalidFileName", name, err)
+		}
+	}
 }

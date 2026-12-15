@@ -116,6 +116,10 @@ func outputBasename(name string) (string, error) {
 	if strings.ContainsAny(name, "/\\") || path.Base(name) != name {
 		return "", zipstream.ErrInvalidFileName
 	}
+	stem := strings.TrimSuffix(name, ".zip")
+	if stem != "" && (strings.HasSuffix(stem, ".") || strings.HasSuffix(stem, " ")) {
+		return "", zipstream.ErrInvalidFileName
+	}
 	return zipstream.FilterFilename(name)
 }
 

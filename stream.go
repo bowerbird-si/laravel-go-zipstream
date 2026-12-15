@@ -457,7 +457,7 @@ func (s *Stream) readPayload(e entry, r io.Reader, out io.Writer) (fileStats, er
 		if n > 0 {
 			emptyReads = 0
 			stats.uncompressed += uint64(n)
-			if !s.config.EnableZip64 && stats.uncompressed > max32 {
+			if !s.config.EnableZip64 && stats.uncompressed >= max32 {
 				return fileStats{}, failure("read entry", ErrOverflow, "uncompressed size requires ZIP64", nil)
 			}
 			stats.crc = crc32.Update(stats.crc, crc32.IEEETable, buf[:n])
@@ -491,7 +491,7 @@ func (s *Stream) readPayload(e entry, r io.Reader, out io.Writer) (fileStats, er
 }
 
 func (s *Stream) checkAdvance(n uint64) error {
-	if n > math.MaxUint64-s.offset || !s.config.EnableZip64 && s.offset+n > max32 {
+	if n > math.MaxUint64-s.offset || !s.config.EnableZip64 && s.offset+n >= max32 {
 		return failure("write archive", ErrOverflow, "archive byte count", nil)
 	}
 	if s.config.MaxArchiveBytes != 0 && s.offset+n > s.config.MaxArchiveBytes {
@@ -520,7 +520,7 @@ func (s *Stream) write(p []byte) error {
 	}
 	if s.config.OperationMode == ModeNormal {
 		if s.config.SendHTTPHeaders && s.config.HTTPHeaderCallback != nil {
-			for _, name := range []string{"Content-Type", "Content-Disposition", "Pragma", "Cache-Control", "Content-Transfer-Encoding"} {
+			for _, name := range []string{"Content-Type", "Content-Disposition", "Cache-Control", "Content-Transfer-Encoding"} {
 				s.config.HTTPHeaderCallback(name, s.headers.Get(name))
 			}
 			s.config.SendHTTPHeaders = false

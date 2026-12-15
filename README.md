@@ -4,12 +4,9 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/bowerbird-si/laravel-go-zipstream/ci.yml?branch=main&style=flat&logo=githubactions&logoColor=white&label=CI)](https://github.com/bowerbird-si/laravel-go-zipstream/actions/workflows/ci.yml) [![status: pre-release](https://img.shields.io/badge/status-pre--release-orange?style=flat)](#status-and-licence) [![docs](https://img.shields.io/badge/docs-guide-blue?style=flat&logo=readthedocs)](https://github.com/bowerbird-si/laravel-go-zipstream/blob/main/docs/index.md) [![PHP parity: full](https://img.shields.io/badge/parity-full%20%C2%B7%2050%20fixtures-brightgreen?style=flat&logo=php)](#php-parity) [![Go 1.27](https://img.shields.io/badge/Go-1.27-blue?style=flat&logo=go)](#compatibility) [![Licence: MIT](https://img.shields.io/badge/licence-MIT-blue?style=flat)](LICENSE)
 <!-- /kit:badges -->
 
-Go port of [`stechstudio/laravel-zipstream`](https://github.com/stechstudio/laravel-zipstream): streaming ZIP and ZIP64 downloads with Content-Length prediction.
+Go port of [`stechstudio/laravel-zipstream`](https://github.com/stechstudio/laravel-zipstream) and [`maennchen/zipstream-php`](https://github.com/maennchen/ZipStream-PHP): streaming ZIP and ZIP64 downloads with `Content-Length` prediction.
 
-It aims to produce the same output as the PHP package on Laravel for Go, and is tested against fixtures
-that PHP itself generates.
-
-**Status:** in development, not released yet.
+It streams ZIP archives directly to HTTP responses, files, or `go.laravel.com/storage` disks in constant memory, tested against fixtures that PHP itself generates.
 
 ## Quick start
 
@@ -18,39 +15,34 @@ go get github.com/bowerbird-si/laravel-go-zipstream
 ```
 
 ```go
-package zipstream_test
+package main
 
 import (
-	"archive/zip"
-	"bytes"
-	"fmt"
+	laravel "go.laravel.com"
+	"go.laravel.com/config"
+	"go.laravel.com/routing"
+	"go.laravel.com/web"
 
-	"github.com/bowerbird-si/laravel-go-zipstream"
+	"github.com/bowerbird-si/laravel-go-zipstream/laravelzipstream"
 )
 
-func Example() {
-	var output bytes.Buffer
-	stream, err := zipstream.New(&output)
-	if err != nil {
-		panic(err)
+func appOptions() laravel.Options {
+	return laravel.Options{
+		Packages: []laravel.Package{laravelzipstream.New()},
+		Routes: laravel.Routes{
+			API: func(routes *routing.Router, _ *config.Config) {
+				routes.Get("/reports", func(r *web.Request) *web.Response {
+					return laravelzipstream.Create(r.Context(), "reports").
+						AddRaw([]byte("quarter,revenue\n"), "report.csv").
+						Response()
+				})
+			},
+		},
 	}
-	if err := stream.AddFile("hello.txt", []byte("Hello, ZIP!")); err != nil {
-		panic(err)
-	}
-	if _, err := stream.Finish(); err != nil {
-		panic(err)
-	}
-
-	archive, err := zip.NewReader(bytes.NewReader(output.Bytes()), int64(output.Len()))
-	if err != nil {
-		panic(err)
-	}
-	fmt.Println(archive.File[0].Name)
-	// Output: hello.txt
 }
 ```
 
-The same code is in [`example_test.go`](example_test.go); CI compiles it, and runs it when it has an `// Output:` line.
+The same route is tested in [`laravelzipstream/example_test.go`](laravelzipstream/example_test.go); pass `laravel.Options` to `laravel.New` in `main`. A standalone, standard-library-only core example that runs in CI is in [`example_test.go`](example_test.go).
 
 ## PHP parity
 
@@ -59,23 +51,19 @@ Follows [stechstudio/laravel-zipstream](https://github.com/stechstudio/laravel-z
 
 | Parity level | Abilities | Covered | Diverged | Planned | PHP fixtures | Last verified |
 | --- | --- | --- | --- | --- | --- | --- |
-| full | 40 | 36 | 4 | 0 | 50 | 2026-12-15 |
+| full | 40 | 35 | 5 | 0 | 50 | 2026-12-15 |
 
 Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/laravel-go-zipstream/blob/main/parity.toml), with the tests that cover it or the reason it differs.
 <!-- /kit:parity -->
 
 ## Differences from PHP
 
-- Store output follows the ZIP records emitted by ZipStream-PHP. Deflate uses Go's standard-library
-  encoder, so compressed bytes and sizes can differ from PHP's zlib output.
-- Strict simulation can forecast stored byte slices and local regular files from their known sizes.
-  Simulation replay checks the predicted output size.
-- Entry paths reject traversal segments, drive prefixes, and control bytes. ASCII conversion uses a
-  built-in subset of Laravel's transliteration mappings.
-- Remote sources require explicit opt-in and enforce host, address, redirect, and response size limits.
-- Use Laravel storage disks for S3 objects. The default source factory rejects standalone `s3://` URLs.
-- The adapter streams inside the Laravel process. PHP's external handoff server, callback route, and
-  Artisan commands are outside the Go adapter's API.
+- **`core.entry_name_sanitization`:** Strips leading slashes and replaces Windows-illegal characters, and rejects traversal segments (`.` / `..`), Windows drive prefixes, trailing dots or spaces, Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`-`9`, `LPT1`-`9`), NUL bytes, and ASCII control characters.
+- **`core.http_headers`:** Defaults to `Cache-Control: private, no-store` and omits `Pragma: public` so shared caches do not store authenticated downloads. `Content-Type`, RFC 5987 `Content-Disposition`, and `Content-Transfer-Encoding` match PHP.
+- **`builder.add_remote_http`:** Remote HTTP/HTTPS fetching is disabled by default (`ZIPSTREAM_ALLOW_REMOTE_FILES=false`). Opted-in requests enforce scheme checks, optional `AllowedHosts`, pinned DNS resolution with private/metadata IP blocking, redirect limits, timeouts, and response byte limits.
+- **`source.standalone_s3_uri`:** Standalone `s3://` URIs are rejected by the default factory; use `AddFromDisk`, `SaveToDisk`, and `CacheToDisk` with a configured `go.laravel.com/storage` S3 disk.
+- **`handoff.external_server_and_commands`:** Streams archives in-process in goroutines with bounded memory; PHP's external handoff server, callback route, and Artisan commands are omitted.
+- **Deflate byte streams:** Uncompressed (`Store`) archives match ZipStream-PHP 3.2.2 records and exact byte lengths. Compressed (`Deflate`) entries use Go's `compress/flate` encoder, so compressed bytes can differ from PHP's zlib while extracting to identical bytes and CRC-32 values.
 
 ## Installation and configuration
 
@@ -90,7 +78,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-zipstream/blob/main/d
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-48 tests · 50 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
+51 tests · 50 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
@@ -108,7 +96,8 @@ sure, open an issue first.
 
 ## Credits
 
-Based on [stechstudio/laravel-zipstream](https://github.com/stechstudio/laravel-zipstream). Its licence notice is in [NOTICE](NOTICE).
+Based on [stechstudio/laravel-zipstream](https://github.com/stechstudio/laravel-zipstream) and
+[maennchen/zipstream-php](https://github.com/maennchen/ZipStream-PHP). Their licence notices are in [NOTICE](NOTICE).
 
 ## Status and licence
 

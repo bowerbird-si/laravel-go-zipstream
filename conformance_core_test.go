@@ -280,8 +280,22 @@ func checkCoreHeaders(t *testing.T, c coreCase, want coreFixture) {
 	if _, err := stream.Finish(); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(got, want.Headers) {
-		t.Fatalf("headers:\n got %q\nwant %q", got, want.Headers)
+	// Go deliberately hardens caching headers to "Cache-Control: private, no-store"
+	// (omitting "Pragma: public") while matching Content-Type, RFC 5987 Content-Disposition,
+	// and Content-Transfer-Encoding from the PHP fixture.
+	expected := make([]string, 0, len(want.Headers))
+	for _, line := range want.Headers {
+		switch {
+		case strings.HasPrefix(line, "Pragma: "):
+			continue
+		case strings.HasPrefix(line, "Cache-Control: "):
+			expected = append(expected, "Cache-Control: private, no-store")
+		default:
+			expected = append(expected, line)
+		}
+	}
+	if !reflect.DeepEqual(got, expected) {
+		t.Fatalf("headers:\n got %q\nwant %q", got, expected)
 	}
 }
 

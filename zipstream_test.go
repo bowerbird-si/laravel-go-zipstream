@@ -137,10 +137,11 @@ func TestHeaderRecords(t *testing.T) {
 		})
 	}
 
-	h := entryHeader{name: "x", comment: "comment", version: VersionStore, offset: max32 + 1}
+	h := entryHeader{name: "x", comment: "comment", version: VersionStore, offset: max32}
 	stats := fileStats{compressed: max32 + 2, uncompressed: max32 + 2}
 	local, err := h.local(stats, true)
-	if err != nil || len(local) != 59 || h.version != VersionZip64 {
+	// APPNOTE 4.5.3: LFH ZIP64 extra field carries only original+compressed sizes (20 bytes), never offset.
+	if err != nil || len(local) != 51 || binary.LittleEndian.Uint16(local[28:]) != 20 || h.version != VersionZip64 {
 		t.Fatalf("synthetic large local: %x, %v", local, err)
 	}
 	cd, err := h.central(stats)
@@ -149,8 +150,12 @@ func TestHeaderRecords(t *testing.T) {
 	}
 	u64 := binary.LittleEndian.Uint64
 	if binary.LittleEndian.Uint16(cd[30:]) != 28 ||
-		u64(cd[51:]) != max32+2 || u64(cd[59:]) != max32+2 || u64(cd[67:]) != max32+1 {
+		u64(cd[51:]) != max32+2 || u64(cd[59:]) != max32+2 || u64(cd[67:]) != max32 {
 		t.Fatalf("synthetic large central extra: %x", cd)
+	}
+	// Exact 0xFFFFFFFF size requires ZIP64 (sentinel boundary).
+	if _, err := (&entryHeader{name: "x", version: VersionStore}).local(fileStats{compressed: max32, uncompressed: 10}, false); !errors.Is(err, ErrOverflow) {
+		t.Fatalf("ZIP32 sentinel size boundary: %v", err)
 	}
 	if _, err := h.local(stats, false); !errors.Is(err, ErrOverflow) {
 		t.Fatalf("ZIP32 oversized header: %v", err)
@@ -159,7 +164,7 @@ func TestHeaderRecords(t *testing.T) {
 
 func TestEndRecordsBoundaries(t *testing.T) {
 	for _, test := range []struct{ count, offset, size uint64 }{
-		{max16, 0, 41}, {1, max32 + 1, 41}, {1, 8, max32 + 1},
+		{max16, 0, 41}, {1, max32, 41}, {1, 8, max32},
 	} {
 		b, err := endRecords(test.count, test.offset, test.size, "", true)
 		u64 := binary.LittleEndian.Uint64
@@ -173,9 +178,15 @@ func TestEndRecordsBoundaries(t *testing.T) {
 			t.Fatalf("ZIP32 overflow %v", err)
 		}
 	}
-	b, err := endRecords(max16-1, max32, max32, "", true)
+	b, err := endRecords(max16-1, max32-1, max32-1, "", true)
 	if err != nil || len(b) != 22 {
 		t.Fatalf("ZIP32 boundary %x, %v", b, err)
+	}
+	if _, err := endRecords(1, 0, 10, "spoofed PK\x05\x06 comment", true); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("EOCD signature in comment: %v", err)
+	}
+	if _, err := New(io.Discard, WithComment("bad PK\x05\x06")); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("New with EOCD signature in comment: %v", err)
 	}
 	if _, err := endRecords(1, math.MaxUint64, 1, "", true); !errors.Is(err, ErrOverflow) {
 		t.Fatalf("end records arithmetic: %v", err)
@@ -230,7 +241,7 @@ func TestSimulation(t *testing.T) {
 					t.Fatal(err)
 				}
 				got, err := s.ExecuteSimulation()
-				if err != nil || got != prediction || got != uint64(out.Len()) || headers != 5 || opens != before+1 || closes != opens {
+				if err != nil || got != prediction || got != uint64(out.Len()) || headers != 4 || opens != before+1 || closes != opens {
 					t.Fatalf("replayed %d, predicted %d, err %v, opens %d, closes %d, headers %d", got, prediction, err, opens, closes, headers)
 				}
 				if _, err := build(&normal, ModeNormal, false).Finish(); err != nil {
@@ -403,7 +414,8 @@ func TestHTTPHeaderCallbackAndFlush(t *testing.T) {
 	if _, err := s.Finish(); err != nil {
 		t.Fatal(err)
 	}
-	if out.flushes != 1 || len(got) != 5 || got.Get("Content-Type") == "" ||
+	if out.flushes != 1 || len(got) != 4 || got.Get("Content-Type") == "" ||
+		got.Get("Cache-Control") != "private, no-store" || got.Get("Pragma") != "" ||
 		got.Get("Content-Disposition") != "attachment; filename*=UTF-8''my%20files.zip" {
 		t.Fatalf("flushes %d, headers %v", out.flushes, got)
 	}

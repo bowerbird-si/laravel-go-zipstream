@@ -34,6 +34,8 @@ type Builder struct {
 	cache       cacheTarget
 	then        func(context.Context, uint64)
 	finalSize   uint64
+	rawBytes    uint64
+	metaBytes   uint64
 	err         error
 }
 
@@ -141,12 +143,16 @@ func (b *Builder) AddSource(src Source) *Builder {
 	if err != nil {
 		return b.fail(err)
 	}
+	if err := b.checkQueueBudget(name, src.Comment()); err != nil {
+		return b.fail(err)
+	}
 	name, accepted, err := b.queue.Add(name, src)
 	if err != nil {
 		return b.fail(err)
 	}
 	if accepted {
 		src.SetZipPath(name)
+		b.recomputeBudgets()
 	}
 	return b
 }
@@ -195,8 +201,19 @@ func (b *Builder) AddRaw(data []byte, zipPath string, opts ...SourceOption) *Bui
 	if b.err != nil {
 		return b
 	}
+	limit := b.cfg.MaxRawBytes
+	if b.cfg.MaxArchiveBytes != 0 && b.cfg.MaxArchiveBytes < limit {
+		limit = b.cfg.MaxArchiveBytes
+	}
+	n := uint64(len(data))
+	if n > limit || b.rawBytes > limit-n {
+		return b.fail(zipstream.ErrLimitExceeded)
+	}
 	src, err := NewRawFile(data, zipPath, opts...)
-	return b.add(src, err)
+	if err != nil {
+		return b.fail(err)
+	}
+	return b.AddSource(src)
 }
 
 // AddReader queues a reader as a PHP FileContract source.
@@ -222,12 +239,54 @@ func (b *Builder) AddURL(rawURL string, zipPath ...string) *Builder {
 
 // AddDirectory queues an empty directory as in PHP Builder::addDirectory.
 func (b *Builder) AddDirectory(name string) *Builder {
+	if b.err != nil {
+		return b
+	}
 	name, err := zipstream.NormalizeZipPath(name, b.cfg.ASCIIFilenames)
 	if err != nil {
 		return b.fail(err)
 	}
+	dirName := name
+	if !strings.HasSuffix(dirName, "/") {
+		dirName += "/"
+	}
+	if err := b.checkQueueBudget(dirName, ""); err != nil {
+		return b.fail(err)
+	}
 	b.directories = append(b.directories, name)
+	b.recomputeBudgets()
 	return b
+}
+
+func (b *Builder) checkQueueBudget(name, comment string) error {
+	addsEntry := !b.queue.Has(name) || b.cfg.ConflictStrategy == zipstream.ConflictRename
+	if addsEntry && len(b.queue.Entries())+len(b.directories)+1 > b.cfg.MaxEntries {
+		return zipstream.ErrLimitExceeded
+	}
+	entryBytes := uint64(46 + len(name) + len(comment))
+	if entryBytes > b.cfg.MaxCentralDirectoryBytes || (addsEntry && b.metaBytes > b.cfg.MaxCentralDirectoryBytes-entryBytes) {
+		return zipstream.ErrLimitExceeded
+	}
+	return nil
+}
+
+func (b *Builder) recomputeBudgets() {
+	var meta, raw uint64
+	for _, e := range b.queue.Entries() {
+		meta += uint64(46 + len(e.ZipPath) + len(e.Value.Comment()))
+		if rf, ok := e.Value.(*RawFile); ok {
+			raw += uint64(len(rf.data))
+		}
+	}
+	for _, dir := range b.directories {
+		extra := len(dir)
+		if !strings.HasSuffix(dir, "/") {
+			extra++
+		}
+		meta += uint64(46 + extra)
+	}
+	b.metaBytes = meta
+	b.rawBytes = raw
 }
 
 // Has reports whether a normalized file path is queued, as in PHP Builder::has.

@@ -78,6 +78,17 @@ func TestFilenameRules(t *testing.T) {
 			t.Errorf("NormalizeZipPath(%q) = %q, %v", in, got, err)
 		}
 	}
+	for _, bad := range []string{
+		"a.", "a ", "dir./file.txt", "dir /file.txt",
+		"CON", "prn.txt", "Aux.tar.gz", "sub/nul", "COM1", "com9.log", "LPT1.bin", "lpt9",
+	} {
+		if _, err := FilterFilename(bad); !errors.Is(err, ErrInvalidFileName) {
+			t.Errorf("FilterFilename(%q) = %v, want ErrInvalidFileName", bad, err)
+		}
+		if _, err := NormalizeZipPath(bad, true); !errors.Is(err, ErrInvalidFileName) {
+			t.Errorf("NormalizeZipPath(%q) = %v, want ErrInvalidFileName", bad, err)
+		}
+	}
 	if got, err := FilterFilename(`/a\b:c*?"<>|`); err != nil || got != "a_b_c______" {
 		t.Fatalf("filtered path %q, %v", got, err)
 	}
@@ -98,8 +109,8 @@ func TestFilenameRules(t *testing.T) {
 func TestHTTPHeaders(t *testing.T) {
 	h, err := HTTPHeaders(" \"a';\\中\x00\r\n #[]/~\xff.zip ", "attachment", "application/zip")
 	want := "attachment; filename*=UTF-8''a%E4%B8%AD%20%23%5B%5D%2F~%FF.zip"
-	if err != nil || h.Get("Content-Disposition") != want || h.Get("Pragma") != "public" ||
-		h.Get("Cache-Control") != "public, must-revalidate" || h.Get("Content-Transfer-Encoding") != "binary" {
+	if err != nil || h.Get("Content-Disposition") != want || h.Get("Pragma") != "" ||
+		h.Get("Cache-Control") != "private, no-store" || h.Get("Content-Transfer-Encoding") != "binary" {
 		t.Fatalf("headers %v, %v", h, err)
 	}
 	h, err = HTTPHeaders("", "inline", "application/zip")

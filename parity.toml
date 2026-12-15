@@ -172,8 +172,9 @@ tests = [
 [[ability]]
 id = "core.http_headers"
 upstream = "ZipStream HTTP headers: Content-Type, RFC 5987 Content-Disposition filename sanitization, Pragma, Cache-Control, Content-Transfer-Encoding"
-status = "covered"
+status = "diverged"
 core = true
+reason = "Go emits Cache-Control: private, no-store and omits Pragma: public by default so shared caches never store authenticated downloads; Content-Type, RFC 5987 Content-Disposition, and Content-Transfer-Encoding match PHP."
 tests = [
   "conformance_core_test.go::TestCoreHeaderFixtures",
   "testdata/conformance/zipstream-core.json#core-http-headers-default",
@@ -195,7 +196,7 @@ id = "core.entry_name_sanitization"
 upstream = "ZipStream File::filterFilename() strips leading slashes and replaces Windows-illegal characters"
 status = "diverged"
 core = true
-reason = "Go strips leading slashes as PHP does and rejects traversal segments, drive prefixes, and control bytes before character replacement."
+reason = "Go strips leading slashes and replaces Windows-illegal characters, and rejects traversal segments, drive prefixes, control bytes, trailing dots/spaces, and Windows reserved device names."
 tests = [
   "conformance_core_test.go::TestCoreArchiveFixtures",
   "testdata/conformance/zipstream-core.json#core-filename-filter-leading-slashes",
