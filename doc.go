@@ -1,4 +1,9 @@
-// Package zipstream is a Go port of stechstudio/laravel-zipstream: streaming ZIP and ZIP64 downloads with Content-Length prediction.
+// Package zipstream writes ZIP and ZIP64 archives to an io.Writer.
+// It ports the streaming behavior of ZipStream\ZipStream and the entry path
+// and queue behavior of STS\ZipStream. Use New to start an archive, AddFile
+// or another entry method to append data, and Finish to write the directory.
 //
-// Upstream: https://github.com/stechstudio/laravel-zipstream
+// ModeSimulateStrict forecasts stored entries of known size without reading their
+// payloads. ModeSimulateLax can read inputs to forecast compressed sizes. After
+// Finish, ExecuteSimulation streams the archive to the configured output.
 package zipstream

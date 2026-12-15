@@ -21,15 +21,32 @@ go get github.com/bowerbird-si/laravel-go-zipstream
 package zipstream_test
 
 import (
+	"archive/zip"
+	"bytes"
 	"fmt"
 
 	"github.com/bowerbird-si/laravel-go-zipstream"
 )
 
-// The quick start: the README shows this example, and CI runs it.
 func Example() {
-	fmt.Println(zipstream.Version != "")
-	// Output: true
+	var output bytes.Buffer
+	stream, err := zipstream.New(&output)
+	if err != nil {
+		panic(err)
+	}
+	if err := stream.AddFile("hello.txt", []byte("Hello, ZIP!")); err != nil {
+		panic(err)
+	}
+	if _, err := stream.Finish(); err != nil {
+		panic(err)
+	}
+
+	archive, err := zip.NewReader(bytes.NewReader(output.Bytes()), int64(output.Len()))
+	if err != nil {
+		panic(err)
+	}
+	fmt.Println(archive.File[0].Name)
+	// Output: hello.txt
 }
 ```
 
@@ -51,7 +68,13 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 
 ## Differences from PHP
 
-None yet. Every deliberate difference is listed here, with its reason.
+- Store output follows the ZIP records emitted by ZipStream-PHP. Deflate uses Go's standard-library
+  encoder, so compressed bytes and sizes can differ from PHP's zlib output.
+- Strict simulation can forecast stored byte slices and local regular files from their known sizes.
+  Simulation replay checks the predicted output size.
+- Entry paths reject traversal segments, drive prefixes, and control bytes. ASCII conversion uses a
+  built-in subset of Laravel's transliteration mappings.
+- Remote sources require explicit opt-in and enforce host, address, redirect, and response size limits.
 
 ## Installation and configuration
 
@@ -66,10 +89,13 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-zipstream/blob/main/d
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-2 tests · 0 PHP fixtures (counted by `kit readme`)
+23 tests · 0 PHP fixtures · 5 fuzz targets (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
+## Related packages
+
+- [`laravel-rust-zipstream`](https://github.com/bowerbird-si/laravel-rust-zipstream): the Rust version of this package.
 <!-- /kit:related -->
 
 ## Contributing
