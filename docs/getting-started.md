@@ -5,7 +5,7 @@ Install `laravel-go-zipstream`, register the package on your Laravel for Go appl
 ## Prerequisites
 
 - Go 1.27 or newer
-- `go.laravel.com` v0.3.0 (when using the `laravelzipstream` adapter; the root `zipstream` package has zero third-party dependencies)
+- `go.laravel.com` v0.4.0 (when using the `laravelzipstream` adapter; the root `zipstream` package has zero third-party dependencies)
 
 ## Install
 
