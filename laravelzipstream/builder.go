@@ -415,7 +415,7 @@ func (b *Builder) context(ctx context.Context) context.Context {
 }
 
 // scopedConfig checks whether optional Laravel integrations are available.
-// Laravel for Go v0.3.0 exposes Config.From as a panicking scope lookup.
+// Laravel for Go v0.7.0 exposes Config.From as a panicking scope lookup.
 func scopedConfig(ctx context.Context) (cfg *config.Config) {
 	defer func() { _ = recover() }()
 	return config.From(ctx)
