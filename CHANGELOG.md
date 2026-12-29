@@ -6,6 +6,8 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-30
+
 ### Changed
 
 - **Breaking:** Download names must be a single UTF-8 filename without controls, at most 1024 bytes before and after percent encoding. Fingerprint metadata allows 16,384 elements and 1 MiB of serialized data. File and disk errors report the operation and category.
