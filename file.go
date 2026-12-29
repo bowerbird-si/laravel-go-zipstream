@@ -15,9 +15,9 @@ func OpenRegularInRoots(path string, roots []string) (*os.File, os.FileInfo, err
 	if len(roots) == 0 {
 		return openRegularFile(path)
 	}
-	matched := false
+	var missing error
 	for root, name := range candidateRoots(path, roots) {
-		matched = true
+
 		tree, err := os.OpenRoot(root)
 		if err != nil {
 			return nil, nil, failure("open allowed root", ErrPathNotAllowed, "", err)
@@ -27,12 +27,13 @@ func OpenRegularInRoots(path string, roots []string) (*os.File, os.FileInfo, err
 		if err == nil {
 			return f, info, nil
 		}
+		missing = err
 		if !errors.Is(err, ErrFileNotFound) {
 			return nil, nil, err
 		}
 	}
-	if matched {
-		return nil, nil, failure("open file", ErrFileNotFound, "", nil)
+	if missing != nil {
+		return nil, nil, missing
 	}
 	return nil, nil, failure("open file", ErrPathNotAllowed, "", nil)
 }
@@ -225,7 +226,7 @@ func (f *AtomicFile) Close() error {
 		err = f.dir.Rename(f.temp, f.target)
 	}
 	if err != nil {
-		f.result = errors.Join(failure("commit atomic file", ErrNotWritable, "", err), removeTemp(f.dir, f.temp))
+		f.result = failure("commit atomic file", ErrNotWritable, "", errors.Join(err, removeTemp(f.dir, f.temp)))
 	}
 	_ = f.dir.Close()
 	return f.result
@@ -235,7 +236,9 @@ func (f *AtomicFile) Close() error {
 func (f *AtomicFile) Abort() error {
 	if !f.done {
 		f.done = true
-		f.result = errors.Join(f.file.Close(), removeTemp(f.dir, f.temp), f.dir.Close())
+		if err := errors.Join(f.file.Close(), removeTemp(f.dir, f.temp), f.dir.Close()); err != nil {
+			f.result = failure("discard atomic file", ErrNotWritable, "", err)
+		}
 	}
 	return f.result
 }

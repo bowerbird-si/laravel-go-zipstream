@@ -140,6 +140,9 @@ func newDiskOutput(ctx context.Context, disk *storage.Disk, filePath string) *di
 	done := make(chan error, 1)
 	go func() {
 		err := disk.WriteStream(ctx, filePath, r)
+		if err != nil {
+			err = &zipstream.Error{Op: "write disk file", Kind: zipstream.ErrNotWritable, Err: err}
+		}
 		_ = r.CloseWithError(err)
 		done <- err
 	}()

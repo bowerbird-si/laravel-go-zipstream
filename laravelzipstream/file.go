@@ -190,7 +190,7 @@ func (f *LocalFile) stat() (os.FileInfo, error) {
 	if err != nil {
 		return nil, err
 	}
-	return info, reader.Close()
+	return info, sourceError("close file", reader.Close())
 }
 
 // Filesize returns the size from PHP LocalFile::calculateFilesize or its override.
@@ -225,8 +225,27 @@ func (f *LocalFile) Open(context.Context) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	return reader, nil
+	return sourceReader{reader}, nil
 }
+
+func sourceError(op string, err error) error {
+	if err == nil || err == io.EOF {
+		return err
+	}
+	return &zipstream.Error{Op: op, Kind: zipstream.ErrFileNotReadable, Err: err}
+}
+
+type sourceReader struct{ io.ReadSeekCloser }
+
+func (r sourceReader) Read(p []byte) (int, error) {
+	n, err := r.ReadSeekCloser.Read(p)
+	return n, sourceError("read file", err)
+}
+func (r sourceReader) Seek(offset int64, whence int) (int64, error) {
+	n, err := r.ReadSeekCloser.Seek(offset, whence)
+	return n, sourceError("seek file", err)
+}
+func (r sourceReader) Close() error { return sourceError("close file", r.ReadSeekCloser.Close()) }
 
 // DiskFile represents PHP File::fromDisk for a Laravel storage disk.
 type DiskFile struct {
@@ -254,7 +273,7 @@ func NewDiskFile(disk *storage.Disk, diskName, sourcePath, zipPath string, opts 
 func (f *DiskFile) Filesize(ctx context.Context) (int64, bool, error) {
 	info, err := f.disk.Stat(ctx, f.sourcePath)
 	if err != nil {
-		return 0, false, err
+		return 0, false, sourceError("stat disk file", err)
 	}
 	if f.sizeSet {
 		return f.size, true, nil
@@ -280,9 +299,9 @@ func (f *DiskFile) LastModified(ctx context.Context) time.Time {
 func (f *DiskFile) Open(ctx context.Context) (io.ReadCloser, error) {
 	r, err := f.disk.ReadStream(ctx, f.sourcePath)
 	if err != nil {
-		return nil, err
+		return nil, sourceError("open disk file", err)
 	}
-	return r, nil
+	return sourceReader{r}, nil
 }
 
 // ReaderFile adapts a reader or callback to PHP's FileContract.

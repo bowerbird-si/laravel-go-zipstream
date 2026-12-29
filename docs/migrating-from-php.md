@@ -95,3 +95,11 @@ Go streams downloads directly in-process in goroutines with bounded memory, so P
 ### Deflate byte streams
 
 Uncompressed (`Store`) archives match `maennchen/zipstream-php` 3.2.2 headers, data descriptors, and exact byte lengths. Compressed (`Deflate`) entries use Go's standard library `compress/flate` encoder, so compressed payloads can differ in byte length from PHP's zlib while extracting to identical bytes and CRC-32 values.
+
+## Go download names and metadata
+
+Use a single UTF-8 filename such as `report.zip`. Go rejects control characters and path separators. The name must fit in 1024 bytes both before and after percent encoding. PHP strips line breaks from the name.
+
+`Fingerprint` accepts up to 16,384 metadata elements across all collections and 1 MiB of PHP-serialized metadata. Exceeding either limit returns `zipstream.ErrLimitExceeded`. For a shared cache, have the application include its authorization scope and the digest of each input in the cache key. The builder cannot infer access rights or reread a one-use source.
+
+Only use `DiskFile` with trusted local disks containing regular files. The framework opens a local file before checking its type. Use `LocalFile` with configured roots when you need the package's regular-file checks. For file and disk errors, inspect the cause with `errors.Is` or `errors.As`.

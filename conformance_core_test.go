@@ -274,6 +274,13 @@ func checkCoreHeaders(t *testing.T, c coreCase, want coreFixture) {
 	stream, err := New(io.Discard, WithOutputName(c.OutputName), WithContentType(c.ContentType),
 		WithContentDisposition(c.ContentDisposition), WithSendHTTPHeaders(true),
 		WithHTTPHeaderCallback(func(name, value string) { got = append(got, name+": "+value) }))
+	if c.ID == "core-http-headers-special-chars" {
+		// PHP strips the line break. Go requires a single download name without controls.
+		if !errors.Is(err, ErrInvalidConfig) || len(got) != 0 {
+			t.Fatalf("download name: %v, headers %v", err, got)
+		}
+		return
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -179,3 +179,12 @@ func TestAtomicFileRefusesSymlink(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestOpenFileErrorCause(t *testing.T) {
+	root := t.TempDir()
+	_, _, err := OpenRegularInRoots(filepath.Join(root, "input.txt"), []string{root})
+	var cause *os.PathError
+	if !errors.Is(err, os.ErrNotExist) || !errors.As(err, &cause) || err.Error() != "open file: file not found" {
+		t.Fatalf("open result: %v", err)
+	}
+}

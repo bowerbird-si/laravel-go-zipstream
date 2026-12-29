@@ -6,6 +6,14 @@ versioning rules: while the version is `0.x`, a minor release may break, a patch
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Download names must be a single UTF-8 filename without controls, at most 1024 bytes before and after percent encoding. Fingerprint metadata allows 16,384 elements and 1 MiB of serialized data. File and disk errors report the operation and category.
+
+### Migration from 0.3
+
+Pass `WithOutputName("report.zip")` where you used to pass `WithOutputName("exports/report.zip")`. Keep directory names in the save destination. Use `errors.Is(err, os.ErrNotExist)` or `errors.As` instead of comparing error text. Pass a short identifier in metadata for larger records.
+
 ## [0.3.0] - 2026-12-28
 
 Requires `go.laravel.com` v0.7.0 (was v0.4.0).

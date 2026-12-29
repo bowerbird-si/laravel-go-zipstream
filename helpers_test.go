@@ -109,11 +109,19 @@ func TestFilenameRules(t *testing.T) {
 }
 
 func TestHTTPHeaders(t *testing.T) {
-	h, err := HTTPHeaders(" \"a';\\中\x00\r\n #[]/~\xff.zip ", "attachment", "application/zip")
-	want := "attachment; filename*=UTF-8''a%E4%B8%AD%20%23%5B%5D%2F~%FF.zip"
+	h, err := HTTPHeaders(" \"a';中 #[]~.zip ", "attachment", "application/zip")
+	want := "attachment; filename*=UTF-8''a%E4%B8%AD%20%23%5B%5D~.zip"
 	if err != nil || h.Get("Content-Disposition") != want || h.Get("Pragma") != "" ||
 		h.Get("Cache-Control") != "private, no-store" || h.Get("Content-Transfer-Encoding") != "binary" {
 		t.Fatalf("headers %v, %v", h, err)
+	}
+	for _, name := range []string{"a/b", "a\\b", "a\nb", "a\x00", "a\x7f", "\xff", "..", "  ", strings.Repeat("a", 1025), strings.Repeat("中", 114)} {
+		if _, err := HTTPHeaders(name, "inline", "application/zip"); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("download name %q: %v", name, err)
+		}
+	}
+	if _, err := HTTPHeaders(strings.Repeat("a", 1024), "inline", "application/zip"); err != nil {
+		t.Fatal(err)
 	}
 	h, err = HTTPHeaders("", "inline", "application/zip")
 	if err != nil || h.Get("Content-Disposition") != "inline" {

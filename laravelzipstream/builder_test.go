@@ -937,3 +937,73 @@ func BenchmarkBuilderQueueScaling(b *testing.B) {
 		})
 	}
 }
+
+func TestFingerprintMetadataLimits(t *testing.T) {
+	for _, value := range []any{strings.Repeat("x", maxMetadataBytes), make([]int, maxMetadataElements), map[string]any{strings.Repeat("k", maxMetadataBytes): nil}} {
+		b := NewBuilder(DefaultConfig(), "export").SetMeta(map[string]any{"item": value})
+		if _, err := b.Fingerprint(t.Context()); !errors.Is(err, zipstream.ErrLimitExceeded) {
+			t.Fatalf("metadata %T: %v", value, err)
+		}
+	}
+}
+
+func TestReadThroughArchiveAndDiskErrors(t *testing.T) {
+	primary, fallback := t.TempDir(), t.TempDir()
+	if err := os.WriteFile(filepath.Join(fallback, "input.txt"), []byte("body"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	disk, err := storage.New(config.Filesystems{Default: "combined", Disks: map[string]config.Disk{
+		"primary":  config.LocalDisk{Root: primary},
+		"fallback": config.LocalDisk{Root: fallback},
+		"combined": config.ReadThroughDisk{Primary: "primary", Fallback: "fallback", Promotion: config.PromoteRequired},
+	}}, primary, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	b := NewBuilder(DefaultConfig(), "report").AddFromDiskInstance(disk, "input.txt")
+	if _, err := b.SaveToDiskInstance(ctx, disk, "saved"); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(filepath.Join(primary, "saved", "report.zip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	readZIP(t, data, "input.txt", "body")
+	if _, err := os.Stat(filepath.Join(primary, "input.txt")); err != nil {
+		t.Fatal(err)
+	}
+	missing, err := NewDiskFile(disk, "combined", "missing-key", "input.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = missing.Open(ctx)
+	var pathErr *os.PathError
+	if !errors.Is(err, os.ErrNotExist) || !errors.As(err, &pathErr) || strings.Contains(err.Error(), "missing-key") {
+		t.Fatalf("disk cause: %v", err)
+	}
+}
+
+func TestS3CacheWriteResult(t *testing.T) {
+	var writes atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Path != "/archives/private-key.zip" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+		_, _ = io.Copy(io.Discard, r.Body)
+		writes.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+	disk, err := storage.New(config.Filesystems{Default: "bucket", Disks: map[string]config.Disk{
+		"bucket": config.S3Disk{Bucket: "archives", Region: "us-east-1", Endpoint: server.URL, PathStyle: true, Credentials: config.AWSCredentials{AccessKeyID: "fixture", SecretAccessKey: "fixture"}},
+	}}, t.TempDir(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := NewBuilder(DefaultConfig(), "report").AddRaw([]byte("body"), "input.txt").CacheToDiskInstance(disk, "private-key.zip")
+	_, err = b.WriteTo(t.Context(), io.Discard)
+	if writes.Load() != 1 || !errors.Is(err, zipstream.ErrNotWritable) || strings.Contains(err.Error(), "private-key") {
+		t.Fatalf("writes=%d result=%v", writes.Load(), err)
+	}
+}

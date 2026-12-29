@@ -5,6 +5,8 @@ package zipstream
 import (
 	"net/http"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // HTTPHeaders builds the headers of ZipStream\ZipStream::sendHttpHeaders.
@@ -14,8 +16,16 @@ func HTTPHeaders(outputName, contentDisposition, contentType string) (http.Heade
 		return nil, failure("build HTTP headers", ErrInvalidConfig, "invalid header value", nil)
 	}
 	if outputName != "" {
-		name := headerNameSanitizer.Replace(outputName)
-		contentDisposition += "; filename*=UTF-8''" + rawURLEncode(strings.Trim(name, " \t\r\n\x00\v"))
+		const maxNameBytes = 1024
+		if len(outputName) > maxNameBytes || !utf8.ValidString(outputName) || strings.ContainsAny(outputName, "/\\") || strings.IndexFunc(outputName, unicode.IsControl) >= 0 {
+			return nil, failure("build HTTP headers", ErrInvalidConfig, "invalid download name", nil)
+		}
+		name := strings.TrimSpace(headerNameSanitizer.Replace(outputName))
+		encoded := rawURLEncode(name)
+		if !safeZipPath(name) || len(encoded) > maxNameBytes {
+			return nil, failure("build HTTP headers", ErrInvalidConfig, "invalid download name", nil)
+		}
+		contentDisposition += "; filename*=UTF-8''" + encoded
 	}
 	h := make(http.Header, 4)
 	h.Set("Content-Type", contentType)

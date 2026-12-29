@@ -7,6 +7,8 @@ import (
 	"crypto/md5"
 	"encoding/hex"
 	"fmt"
+	"hash"
+	"io"
 	"math"
 	"reflect"
 	"slices"
@@ -37,11 +39,20 @@ func (b *Builder) Fingerprint(ctx context.Context) (string, error) {
 		hashes = append(hashes, md5Hex(file.SourceKey()+e.ZipPath+strconv.FormatInt(size, 10)+file.Comment()))
 	}
 	slices.Sort(hashes)
-	var meta strings.Builder
+	digest := md5.New()
+	for _, entry := range hashes {
+		io.WriteString(digest, entry)
+	}
+	io.WriteString(digest, b.OutputName())
+	io.WriteString(digest, b.comment)
+	meta := metadataWriter{digest: digest, remaining: maxMetadataBytes, elements: maxMetadataElements}
 	if err := writePHPMap(&meta, reflect.ValueOf(b.meta), true, 0); err != nil {
 		return "", err
 	}
-	return md5Hex(strings.Join(hashes, "") + b.OutputName() + b.comment + meta.String()), nil
+	if meta.err != nil {
+		return "", meta.err
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
 }
 
 func md5Hex(s string) string {
@@ -49,7 +60,62 @@ func md5Hex(s string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func writePHPMap(out *strings.Builder, value reflect.Value, byValue bool, depth int) error {
+const (
+	maxMetadataBytes    = 1 << 20
+	maxMetadataElements = 16_384
+)
+
+type metadataWriter struct {
+	digest              hash.Hash
+	remaining, elements int
+	err                 error
+}
+
+func (w *metadataWriter) Write(p []byte) (int, error) {
+	if w.err != nil {
+		return 0, w.err
+	}
+	if len(p) > w.remaining {
+		w.err = zipstream.ErrLimitExceeded
+		return 0, w.err
+	}
+	w.remaining -= len(p)
+	return w.digest.Write(p)
+}
+
+func (w *metadataWriter) collection(n int) error {
+	if w.err != nil {
+		return w.err
+	}
+	if n > w.elements {
+		return zipstream.ErrLimitExceeded
+	}
+	w.elements -= n
+	return nil
+}
+
+func writePHPMap(out *metadataWriter, value reflect.Value, byValue bool, depth int) error {
+	if err := out.collection(value.Len()); err != nil {
+		return err
+	}
+	// Bound strings before comparing keys or parsing numeric strings during sorting.
+	left := out.remaining
+	for it := value.MapRange(); it.Next(); {
+		left -= len(it.Key().String())
+		if left < 0 {
+			return zipstream.ErrLimitExceeded
+		}
+		v := it.Value()
+		if v.Kind() == reflect.Interface {
+			v = v.Elem()
+		}
+		if v.Kind() == reflect.String {
+			left -= v.Len()
+			if left < 0 {
+				return zipstream.ErrLimitExceeded
+			}
+		}
+	}
 	keys := value.MapKeys()
 	slices.SortFunc(keys, func(a, b reflect.Value) int {
 		return strings.Compare(a.String(), b.String())
@@ -71,15 +137,24 @@ func writePHPMap(out *strings.Builder, value reflect.Value, byValue bool, depth 
 			return err
 		}
 	}
-	out.WriteByte('}')
+	io.WriteString(out, "}")
 	return nil
 }
 
-func writePHPString(out *strings.Builder, s string) {
-	fmt.Fprintf(out, "s:%d:\"%s\";", len(s), s)
+func writePHPString(out *metadataWriter, s string) {
+	if len(s) > out.remaining {
+		out.err = zipstream.ErrLimitExceeded
+		return
+	}
+	fmt.Fprintf(out, "s:%d:\"", len(s))
+	io.WriteString(out, s)
+	io.WriteString(out, "\";")
 }
 
-func writePHPValue(out *strings.Builder, value reflect.Value, depth int) error {
+func writePHPValue(out *metadataWriter, value reflect.Value, depth int) error {
+	if out.err != nil {
+		return out.err
+	}
 	if depth > 64 {
 		return fmt.Errorf("%w: fingerprint metadata is nested too deeply", zipstream.ErrInvalidConfig)
 	}
@@ -88,14 +163,14 @@ func writePHPValue(out *strings.Builder, value reflect.Value, depth int) error {
 	}
 	switch value.Kind() {
 	case reflect.Invalid:
-		out.WriteString("N;")
+		io.WriteString(out, "N;")
 	case reflect.String:
 		writePHPString(out, value.String())
 	case reflect.Bool:
 		if value.Bool() {
-			out.WriteString("b:1;")
+			io.WriteString(out, "b:1;")
 		} else {
-			out.WriteString("b:0;")
+			io.WriteString(out, "b:0;")
 		}
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		fmt.Fprintf(out, "i:%d;", value.Int())
@@ -107,6 +182,9 @@ func writePHPValue(out *strings.Builder, value reflect.Value, depth int) error {
 	case reflect.Float32, reflect.Float64:
 		fmt.Fprintf(out, "d:%s;", phpFloat(value.Float()))
 	case reflect.Slice, reflect.Array:
+		if err := out.collection(value.Len()); err != nil {
+			return err
+		}
 		fmt.Fprintf(out, "a:%d:{", value.Len())
 		for i := range value.Len() {
 			fmt.Fprintf(out, "i:%d;", i)
@@ -114,7 +192,7 @@ func writePHPValue(out *strings.Builder, value reflect.Value, depth int) error {
 				return err
 			}
 		}
-		out.WriteByte('}')
+		io.WriteString(out, "}")
 	case reflect.Map:
 		if value.Type().Key().Kind() == reflect.String {
 			return writePHPMap(out, value, false, depth)

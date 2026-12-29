@@ -54,7 +54,7 @@ type Error struct {
 // Error returns the operation, category, and available context.
 func (e *Error) Error() string {
 	message := e.Op
-	for _, part := range []string{errorText(e.Kind), e.Message, errorText(e.Err)} {
+	for _, part := range []string{errorText(e.Kind), e.Message} {
 		if part != "" {
 			if message != "" {
 				message += ": "
